@@ -29,6 +29,8 @@ struct RawPayload {
     model: Option<String>,
     model_name: Option<String>,
     thread_source: Option<String>,
+    source: Option<serde_json::Value>,
+    multi_agent_version: Option<String>,
     effort: Option<String>,
     collaboration_mode: Option<RawCollaborationMode>,
 }
@@ -58,6 +60,8 @@ struct RawTokenUsage {
     input_tokens: u64,
     #[serde(default)]
     cached_input_tokens: u64,
+    #[serde(default)]
+    cache_write_input_tokens: u64,
     #[serde(default)]
     output_tokens: u64,
     #[serde(default)]
@@ -202,17 +206,21 @@ pub fn parse_file(path: &Path) -> Vec<UsageRecord> {
 fn parse_content(content: &str, session_id: &str) -> Vec<UsageRecord> {
     let mut records = Vec::new();
     let (project, title) = extract_meta(content);
-    // 旧版子代理没有通信边界标记，只有确认边界存在时才能剔除边界前的继承历史。
-    let is_subagent_rollout = content
+    // Only the outer session owns the file. Forked history may contain more
+    // session_meta records belonging to other (including subagent) sessions.
+    let session_meta = content
         .lines()
         .filter_map(|line| serde_json::from_str::<RawLine>(line.trim()).ok())
-        .any(|raw| {
-            raw.kind.as_deref() == Some("session_meta")
-                && raw
-                    .payload
-                    .as_ref()
-                    .and_then(|payload| payload.thread_source.as_deref())
-                    == Some("subagent")
+        .find(|raw| raw.kind.as_deref() == Some("session_meta"))
+        .and_then(|raw| raw.payload);
+    let is_spawned_thread = session_meta
+        .as_ref()
+        .and_then(|meta| meta.source.as_ref())
+        .and_then(|source| source.get("subagent"))
+        .is_some_and(|subagent| subagent.get("thread_spawn").is_some());
+    let is_subagent_rollout = is_spawned_thread
+        || session_meta.as_ref().is_some_and(|meta| {
+            meta.thread_source.as_deref() == Some("subagent")
         });
     let has_communication_boundary = is_subagent_rollout
         && content
@@ -224,7 +232,17 @@ fn parse_content(content: &str, session_id: &str) -> Vec<UsageRecord> {
     let mut current_model: Option<String> = None;
     let mut current_effort: Option<String> = None;
     let mut previous_totals: Option<RawTokenUsage> = None;
-    let mut usage_started = !has_communication_boundary;
+    // A new thread_spawn file can be scanned while inherited history is still
+    // being written, before its first communication boundary. Never bill that
+    // partial snapshot. Older standalone subagents (e.g. guardian) without a
+    // thread_spawn source and explicit v1 spawned agents retain their existing
+    // last/cumulative usage behavior (v1 has no communication marker).
+    let uses_communication_protocol = session_meta.as_ref().is_some_and(|meta| {
+        meta.multi_agent_version.as_deref() != Some("v1")
+    });
+    let waits_for_boundary =
+        (is_spawned_thread && uses_communication_protocol) || has_communication_boundary;
+    let mut usage_started = !waits_for_boundary;
     for line in content.lines() {
         let line = line.trim();
         if line.is_empty() {
@@ -235,7 +253,7 @@ fn parse_content(content: &str, session_id: &str) -> Vec<UsageRecord> {
         };
 
         // 新版子代理从通信边界后开始计量，边界前累计值仍参与后续差分。
-        if has_communication_boundary
+        if waits_for_boundary
             && raw.kind.as_deref() == Some("inter_agent_communication_metadata")
         {
             usage_started = true;
@@ -280,6 +298,7 @@ fn parse_content(content: &str, session_id: &str) -> Vec<UsageRecord> {
                 let counters_regressed = previous_totals.as_ref().is_some_and(|previous| {
                     t.input_tokens < previous.input_tokens
                         || t.cached_input_tokens < previous.cached_input_tokens
+                        || t.cache_write_input_tokens < previous.cache_write_input_tokens
                         || t.output_tokens < previous.output_tokens
                         || t.reasoning_output_tokens < previous.reasoning_output_tokens
                         || t.total_tokens < previous.total_tokens
@@ -301,6 +320,7 @@ fn parse_content(content: &str, session_id: &str) -> Vec<UsageRecord> {
         let Some(usage) = usage else { continue };
         if usage.input_tokens == 0
             && usage.cached_input_tokens == 0
+            && usage.cache_write_input_tokens == 0
             && usage.output_tokens == 0
             && usage.reasoning_output_tokens == 0
         {
@@ -310,18 +330,21 @@ fn parse_content(content: &str, session_id: &str) -> Vec<UsageRecord> {
             continue;
         };
         let model = current_model.clone().unwrap_or_else(|| "gpt-5".to_string());
-        // Codex reports input inclusive of cached reads; the billable
-        // fresh input is input - cached (ccusage non_cached_input_tokens).
+        // Input includes both cache reads and writes. Normalize to disjoint
+        // billing buckets, clamping malformed counters to the input total.
+        // https://developers.openai.com/api/docs/guides/prompt-caching
         let cached = usage.cached_input_tokens.min(usage.input_tokens);
-        let fresh_input = usage.input_tokens - cached;
+        let written = usage.cache_write_input_tokens.min(usage.input_tokens - cached);
+        let fresh_input = usage.input_tokens - cached - written;
         // Content-based dedup key: identical events in different session
         // files (e.g. resumed sessions) count once.
         let dedup_key = format!(
-            "codex:{}:{}:{}:{}:{}:{}",
+            "codex:{}:{}:{}:{}:{}:{}:{}",
             ts,
             model,
             usage.input_tokens,
             cached,
+            written,
             usage.output_tokens,
             usage.reasoning_output_tokens
         );
@@ -335,7 +358,9 @@ fn parse_content(content: &str, session_id: &str) -> Vec<UsageRecord> {
             reasoning_effort: current_effort.clone().unwrap_or_default(),
             input_tokens: fresh_input,
             output_tokens: usage.output_tokens,
-            cache_creation_5m: 0,
+            // The shared field also stores unsplit cache creation, not a
+            // claim that Codex uses a five-minute cache lifetime.
+            cache_creation_5m: written,
             cache_creation_1h: 0,
             cache_read_tokens: cached,
             cost_usd: None,
@@ -404,6 +429,9 @@ fn subtract_usage(total: &RawTokenUsage, previous: Option<&RawTokenUsage>) -> Ra
         cached_input_tokens: total
             .cached_input_tokens
             .saturating_sub(prev.cached_input_tokens),
+        cache_write_input_tokens: total
+            .cache_write_input_tokens
+            .saturating_sub(prev.cache_write_input_tokens),
         output_tokens: total.output_tokens.saturating_sub(prev.output_tokens),
         reasoning_output_tokens: total
             .reasoning_output_tokens
@@ -415,6 +443,187 @@ fn subtract_usage(total: &RawTokenUsage, previous: Option<&RawTokenUsage>) -> Ra
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn cache_usage_event(timestamp: u64, info: serde_json::Value) -> String {
+        serde_json::json!({
+            "timestamp": format!("2026-09-07T00:00:{timestamp:02}Z"),
+            "type": "event_msg",
+            "payload": {"type": "token_count", "info": info}
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn cache_writes_are_disjoint_billed_once_and_differenced() {
+        let first = serde_json::json!({"input_tokens": 1000, "cached_input_tokens": 600,
+            "cache_write_input_tokens": 300, "output_tokens": 100,
+            "reasoning_output_tokens": 40, "total_tokens": 1100});
+        let second = serde_json::json!({"input_tokens": 2000, "cached_input_tokens": 1300,
+            "cache_write_input_tokens": 500, "output_tokens": 150,
+            "reasoning_output_tokens": 60, "total_tokens": 2150});
+        let content = [
+            cache_usage_event(1, serde_json::json!({"total_token_usage": first})),
+            cache_usage_event(2, serde_json::json!({"total_token_usage": first})),
+            cache_usage_event(3, serde_json::json!({"total_token_usage": second})),
+        ]
+        .join("\n");
+        let records = parse_content(&content, "cache-test");
+        assert_eq!(records.len(), 2);
+        assert_eq!(
+            (
+                records[0].input_tokens,
+                records[0].cache_read_tokens,
+                records[0].cache_creation_5m,
+                records[0].output_tokens
+            ),
+            (100, 600, 300, 100)
+        );
+        assert_eq!(
+            (
+                records[1].input_tokens,
+                records[1].cache_read_tokens,
+                records[1].cache_creation_5m,
+                records[1].output_tokens
+            ),
+            (100, 700, 200, 50)
+        );
+        assert_eq!(
+            records.iter().map(UsageRecord::total_tokens).sum::<u64>(),
+            2150
+        );
+        let prices = crate::pricing::PricingMap::load(None);
+        let pricing = prices.resolve("gpt-5.6-sol").unwrap();
+        let cost = crate::cost::calculate_cost_with(&records[0], &pricing);
+        // $5 input, $0.5 read, $6.25 write, $30 output per million.
+        assert!((cost - 0.005675).abs() < 1e-12);
+    }
+
+    #[test]
+    fn cache_write_counter_reset_uses_last_usage() {
+        let content = [
+            cache_usage_event(
+                1,
+                serde_json::json!({"total_token_usage": {
+                "input_tokens": 100, "cache_write_input_tokens": 80, "total_tokens": 100}}),
+            ),
+            cache_usage_event(
+                2,
+                serde_json::json!({"total_token_usage": {
+                "input_tokens": 200, "cache_write_input_tokens": 20, "total_tokens": 200},
+                "last_token_usage": {"input_tokens": 50, "cache_write_input_tokens": 20,
+                    "total_tokens": 50}}),
+            ),
+        ]
+        .join("\n");
+        let records = parse_content(&content, "cache-reset");
+        assert_eq!(records.len(), 2);
+        assert_eq!(records[1].input_tokens, 30);
+        assert_eq!(records[1].cache_creation_5m, 20);
+        assert_eq!(records[1].total_tokens(), 50);
+    }
+
+    #[test]
+    fn cache_writes_support_last_usage_and_clamp_invalid_counts() {
+        for (read, write, expected) in [
+            (30, 10, (10, 30, 10)),
+            (30, 100, (0, 30, 20)),
+            (100, 100, (0, 50, 0)),
+            (0, 0, (50, 0, 0)),
+        ] {
+            let content = cache_usage_event(
+                1,
+                serde_json::json!({"last_token_usage": {
+                "input_tokens": 50, "cached_input_tokens": read,
+                "cache_write_input_tokens": write, "output_tokens": 5}}),
+            );
+            let records = parse_content(&content, "cache-last");
+            assert_eq!(records.len(), 1);
+            let r = &records[0];
+            assert_eq!(
+                (r.input_tokens, r.cache_read_tokens, r.cache_creation_5m),
+                expected
+            );
+            assert_eq!(r.total_tokens(), 55);
+        }
+    }
+
+    /// Sanitized counters from a real 2026-08-21 parent/child rollout.
+    #[test]
+    fn real_spawn_snapshot_bills_only_the_child_request() {
+        let content = include_str!("../../tests/fixtures/codex-spawn-inherited-usage.jsonl");
+        let before_boundary = content.lines().take(3).collect::<Vec<_>>().join("\n");
+        assert!(parse_content(&before_boundary, "child").is_empty());
+        let records = parse_content(content, "child");
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].input_tokens, 19555);
+        assert_eq!(records[0].cache_read_tokens, 6912);
+        assert_eq!(records[0].output_tokens, 407);
+        assert_eq!(records[0].total_tokens(), 26874);
+    }
+
+    #[test]
+    fn spawned_thread_never_bills_partial_inherited_history() {
+        let mut lines = vec![
+            r#"{"type":"session_meta","payload":{"thread_source":"subagent","source":{"subagent":{"thread_spawn":{"parent_thread_id":"parent","depth":1}}}}}"#.to_string(),
+            r#"{"type":"session_meta","payload":{"thread_source":"user"}}"#.to_string(),
+            r#"{"type":"turn_context","payload":{"model":"gpt-5.6-sol"}}"#.to_string(),
+            cache_usage_event(1, serde_json::json!({"total_token_usage": {
+                "input_tokens": 1000000, "cached_input_tokens": 800000,
+                "output_tokens": 10000, "total_tokens": 1010000}})),
+            cache_usage_event(2, serde_json::json!({"total_token_usage": {
+                "input_tokens": 1200000, "cached_input_tokens": 950000,
+                "output_tokens": 11000, "total_tokens": 1211000}})),
+        ];
+        // The watcher may observe any prefix before the first message arrives.
+        for end in 1..=lines.len() {
+            assert!(parse_content(&lines[..end].join("\n"), "child").is_empty());
+        }
+        lines.push(
+            r#"{"type":"inter_agent_communication_metadata","payload":{"trigger_turn":true}}"#
+                .into(),
+        );
+        lines.push(r#"{"type":"turn_context","payload":{"model":"gpt-5.6-luna"}}"#.into());
+        assert!(parse_content(&lines.join("\n"), "child").is_empty());
+        let own_usage = cache_usage_event(
+            3,
+            serde_json::json!({"total_token_usage": {
+            "input_tokens": 1201000, "cached_input_tokens": 950800,
+            "output_tokens": 11100, "total_tokens": 1212100}}),
+        );
+        lines.push(own_usage.clone());
+        lines.push(own_usage);
+        let records = parse_content(&lines.join("\n"), "child");
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].model, "gpt-5.6-luna");
+        assert_eq!(records[0].input_tokens, 200);
+        assert_eq!(records[0].cache_read_tokens, 800);
+        assert_eq!(records[0].output_tokens, 100);
+        assert_eq!(records[0].total_tokens(), 1100);
+    }
+
+    #[test]
+    fn v1_spawn_without_communication_boundary_keeps_real_usage() {
+        let content = [
+            r#"{"type":"session_meta","payload":{"thread_source":"subagent","multi_agent_version":"v1","source":{"subagent":{"thread_spawn":{"parent_thread_id":"parent"}}}}}"#.to_string(),
+            cache_usage_event(1, serde_json::json!({"total_token_usage": {"input_tokens": 100, "output_tokens": 10}})),
+        ].join("\n");
+        let records = parse_content(&content, "v1-child");
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].total_tokens(), 110);
+    }
+
+    #[test]
+    fn outer_session_metadata_owns_the_file() {
+        let content = [
+            r#"{"type":"session_meta","payload":{"thread_source":"user","source":"vscode"}}"#.to_string(),
+            r#"{"type":"session_meta","payload":{"thread_source":"subagent","source":{"subagent":{"thread_spawn":{}}}}}"#.to_string(),
+            cache_usage_event(1, serde_json::json!({"total_token_usage": {"input_tokens": 100, "output_tokens": 10}})),
+            r#"{"type":"inter_agent_communication_metadata","payload":{"trigger_turn":true}}"#.to_string(),
+        ].join("\n");
+        let records = parse_content(&content, "parent");
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].total_tokens(), 110);
+    }
 
     /// 子代理只应统计通信边界后的累计增量，不能计入父任务历史快照。
     #[test]

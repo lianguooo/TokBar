@@ -13,7 +13,7 @@ use crate::pricing::{ModelPricing, PricingMap};
 use crate::types::UsageRecord;
 
 /// Bump when parsing/pricing semantics change so cached entries rebuild.
-const SCHEMA_VERSION: i64 = 7;
+const SCHEMA_VERSION: i64 = 9;
 
 pub fn open(db_path: &Path) -> Result<Connection, String> {
     if let Some(parent) = db_path.parent() {
@@ -147,8 +147,15 @@ pub fn open(db_path: &Path) -> Result<Connection, String> {
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap_or(0);
     if version != SCHEMA_VERSION {
+        // v8 adds cache-write accounting; v9 excludes incomplete spawned-thread
+        // history. Rebuild Codex only; archives have no source to reconstruct.
+        let reset = if matches!(version, 7 | 8) {
+            "DELETE FROM entries WHERE agent = 'codex'; DELETE FROM scanned_files WHERE agent = 'codex';"
+        } else {
+            "DELETE FROM entries; DELETE FROM scanned_files;"
+        };
         conn.execute_batch(&format!(
-            "DELETE FROM entries; DELETE FROM scanned_files; PRAGMA user_version = {SCHEMA_VERSION};"
+            "BEGIN; {reset} PRAGMA user_version = {SCHEMA_VERSION}; COMMIT;"
         ))
         .map_err(|e| e.to_string())?;
     }
@@ -479,6 +486,147 @@ fn insert_record(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A future nonzero Codex report must reach the persisted billing facts,
+    /// not merely survive parsing. This fixture never touches the user's DB.
+    #[test]
+    fn future_codex_cache_write_is_persisted_and_priced() {
+        let path = std::env::temp_dir().join(format!(
+            "tokbar-future-cache-write-{}.jsonl",
+            std::process::id()
+        ));
+        std::fs::write(
+            &path,
+            concat!(
+            "{\"type\":\"turn_context\",\"payload\":{\"model\":\"gpt-5.6-sol\"}}\n",
+            "{\"timestamp\":\"2026-09-07T00:00:01Z\",\"type\":\"event_msg\",",
+            "\"payload\":{\"type\":\"token_count\",\"info\":{\"total_token_usage\":{",
+            "\"input_tokens\":1000,\"cached_input_tokens\":600,\"cache_write_input_tokens\":300,",
+            "\"output_tokens\":100,\"reasoning_output_tokens\":40,\"total_tokens\":1100}}}}\n"
+        ),
+        )
+        .unwrap();
+        let records = adapters::codex::parse_file(&path);
+        assert_eq!(records.len(), 1);
+        let record = &records[0];
+        let pricing = PricingMap::load(None).resolve(&record.model).unwrap();
+        let calculated = calculate_cost_with(record, &pricing);
+        let mut conn = open(Path::new(":memory:")).unwrap();
+        let tx = conn.transaction().unwrap();
+        assert_eq!(
+            insert_record(&tx, path.to_str().unwrap(), record, calculated).unwrap(),
+            1
+        );
+        // The same imported report must not add a second charge.
+        assert_eq!(
+            insert_record(&tx, path.to_str().unwrap(), record, calculated).unwrap(),
+            0
+        );
+        tx.commit().unwrap();
+        let actual: (i64, i64, i64, i64, i64, f64) = conn
+            .query_row(
+                "SELECT input_tokens, cache_read_tokens, cache_creation_5m,
+                output_tokens, total_tokens, calculated_cost FROM entries",
+                [],
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                    ))
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            (actual.0, actual.1, actual.2, actual.3, actual.4),
+            (100, 600, 300, 100, 1100)
+        );
+        assert!((actual.5 - 0.005675).abs() < 1e-12);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn cache_write_upgrade_rebuilds_only_codex_and_preserves_archives() {
+        for version in [7, 8] {
+            assert_codex_upgrade_preserves_other_data(version);
+        }
+    }
+
+    fn assert_codex_upgrade_preserves_other_data(version: i64) {
+        let path =
+            std::env::temp_dir().join(format!("tokbar-cache-upgrade-{}.db", std::process::id()));
+        let mut conn = open(&path).unwrap();
+        let tx = conn.transaction().unwrap();
+        for agent in ["codex", "claude-code"] {
+            let record = UsageRecord {
+                agent: agent.into(),
+                project: "test".into(),
+                session_id: "session".into(),
+                title: String::new(),
+                timestamp_ms: 1,
+                model: "gpt-5.6-sol".into(),
+                reasoning_effort: String::new(),
+                input_tokens: 10,
+                output_tokens: 2,
+                cache_creation_5m: 0,
+                cache_creation_1h: 0,
+                cache_read_tokens: 0,
+                cost_usd: None,
+                dedup_key: Some(agent.into()),
+            };
+            insert_record(&tx, agent, &record, 0.1).unwrap();
+            tx.execute("INSERT INTO scanned_files VALUES (?1, ?1, 1, 1)", [agent])
+                .unwrap();
+        }
+        tx.execute_batch(
+            "INSERT INTO usage_archive VALUES ('saved', '2026-09-01', 'codex',
+            'gpt-5.6-sol', 10, 2, 0, 0, 0, 12, 1, 0.1, 0.1, 0.0, 1);
+            INSERT INTO retention_tombstones VALUES ('saved', 'codex', 1, 1);
+            INSERT INTO codex_tier_history VALUES (1, 1);
+            PRAGMA user_version = 7;",
+        )
+        .unwrap();
+        tx.pragma_update(None, "user_version", version).unwrap();
+        tx.commit().unwrap();
+        drop(conn);
+        let conn = open(&path).unwrap();
+        for table in ["entries", "scanned_files"] {
+            let agents: String = conn
+                .query_row(
+                    &format!("SELECT group_concat(agent) FROM {table}"),
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(agents, "claude-code");
+        }
+        for table in [
+            "usage_archive",
+            "retention_tombstones",
+            "codex_tier_history",
+        ] {
+            let count: i64 = conn
+                .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(count, 1);
+        }
+        let version: i64 = conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, SCHEMA_VERSION);
+        drop(conn);
+        let conn = open(&path).unwrap();
+        assert_eq!(
+            conn.query_row("SELECT COUNT(*) FROM entries", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            1
+        );
+        drop(conn);
+        std::fs::remove_file(path).unwrap();
+    }
 
     fn meta(path: &str, mtime_ms: i64, size: i64) -> FileMeta {
         FileMeta {
