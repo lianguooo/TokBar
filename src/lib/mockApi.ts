@@ -6,6 +6,7 @@
 import type {
   Block,
   CodexAccount,
+  CodexProbeState,
   CodexProvider,
   CodexSwitchResult,
   CodexSwitchState,
@@ -55,6 +56,7 @@ let mockProviders: CodexProvider[] = [
     model: "gpt-5.2-codex",
   },
 ];
+const mockProbes: Record<string, CodexProbeState> = {};
 let mockCurrentProvider = "";
 /** Whoever auth.json holds. Unchanged by provider switches, on purpose. */
 const mockLiveAccountId = "acct-plus";
@@ -538,6 +540,24 @@ export async function mockInvoke<T>(
       };
 
       return { ...flags } as T;
+    }
+    case "codex_account_probe_states":
+      return structuredClone(mockProbes) as T;
+    case "codex_account_probe": {
+      const id = String(args?.id ?? "");
+      const now = Math.floor(Date.now() / 1000);
+      const value = mockProbes[id] ?? {
+        enabled: false, quota: { allowed: true, primary: { remainingPercent: 80, resetAt: now + 3600 },
+          secondary: { remainingPercent: 65, resetAt: now + 86400 } },
+        nextRunAt: null, checkedAt: null, attemptedAt: null, status: "", error: null,
+      };
+      if (args?.action === "enable") value.enabled = args?.enabled === true;
+      value.checkedAt = now;
+      value.status = args?.action === "test" ? "success" : "ready";
+      if (args?.action === "test") value.attemptedAt = now;
+      value.nextRunAt = value.enabled ? (value.quota?.primary.resetAt ?? now + 3600) + 60 : null;
+      mockProbes[id] = value;
+      return structuredClone(value) as T;
     }
     case "codex_switch_state":
       return codexState() as T;

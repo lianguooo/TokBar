@@ -22,6 +22,7 @@
 
 pub mod accounts;
 pub mod config;
+pub mod probe;
 
 use std::path::{Path, PathBuf};
 

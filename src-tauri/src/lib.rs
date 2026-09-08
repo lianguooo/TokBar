@@ -367,6 +367,31 @@ fn require_flag(state: &tauri::State<AppState>, flag: &str) -> Result<(), String
 // --- Codex account / provider switch (opt-in) ---------------------------
 
 #[tauri::command]
+async fn codex_account_probe_states(
+    state: tauri::State<'_, AppState>,
+) -> Result<std::collections::BTreeMap<String, codex_switch::probe::ProbeState>, String> {
+    require_flag(&state, "codexSwitch")?;
+    let cache = state.cache_dir.clone();
+    tauri::async_runtime::spawn_blocking(move || codex_switch::probe::states(&cache))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn codex_account_probe(
+    state: tauri::State<'_, AppState>,
+    id: String,
+    action: String,
+    enabled: Option<bool>,
+) -> Result<codex_switch::probe::ProbeState, String> {
+    require_flag(&state, "codexSwitch")?;
+    let cache = state.cache_dir.clone();
+    tauri::async_runtime::spawn_blocking(move || codex_switch::probe::action(&cache, &id, &action, enabled))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
 fn codex_switch_state(
     state: tauri::State<AppState>,
 ) -> Result<codex_switch::QuickSwitchState, String> {
@@ -1007,6 +1032,23 @@ fn spawn_codex_auth_freshness(handle: tauri::AppHandle) {
     });
 }
 
+fn spawn_codex_account_probes(handle: tauri::AppHandle) {
+    std::thread::spawn(move || loop {
+        let state: tauri::State<AppState> = handle.state();
+        let enabled = state
+            .settings
+            .lock()
+            .map(|s| s.codex_switch_enabled)
+            .unwrap_or(false);
+        if enabled {
+            if let Err(error) = codex_switch::probe::tick(&state.cache_dir) {
+                eprintln!("codex account probe: {error}");
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_secs(15));
+    });
+}
+
 fn spawn_pricing_auto_refresh(handle: tauri::AppHandle) {
     const DAY: std::time::Duration = std::time::Duration::from_secs(24 * 3600);
     std::thread::spawn(move || loop {
@@ -1258,6 +1300,7 @@ pub fn run() {
             setup_tray(app)?;
             spawn_pricing_auto_refresh(app.handle().clone());
             spawn_codex_auth_freshness(app.handle().clone());
+            spawn_codex_account_probes(app.handle().clone());
             spawn_usage_watcher(app.handle().clone());
             Ok(())
         })
@@ -1293,6 +1336,8 @@ pub fn run() {
             get_sources,
             get_feature_flags,
             set_feature_flag,
+            codex_account_probe_states,
+            codex_account_probe,
             codex_switch_state,
             codex_switch_select,
             codex_switch_official,

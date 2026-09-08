@@ -183,6 +183,20 @@ export interface FeatureFlags {
 
 export type FeatureFlagKey = "codexSwitch" | "sessionDelete" | "codexInject";
 
+export interface CodexProbeState {
+  enabled: boolean;
+  quota: { primary: CodexQuotaWindow; secondary: CodexQuotaWindow | null; allowed: boolean } | null;
+  nextRunAt: number | null;
+  checkedAt: number | null;
+  attemptedAt: number | null;
+  status: string;
+  error: string | null;
+}
+export interface CodexQuotaWindow {
+  remainingPercent: number;
+  resetAt: number | null;
+}
+
 export interface CodexAccount {
   id: string;
   name: string;
@@ -315,6 +329,10 @@ export const api = {
   }) => call<CodexSwitchResult>("codex_provider_update", { ...p }),
   codexProviderDelete: (id: string) =>
     call<CodexSwitchResult>("codex_provider_delete", { id }),
+  /** Account-scoped quota and opt-in background probes. */
+  codexAccountProbeStates: () => call<Record<string, CodexProbeState>>("codex_account_probe_states"),
+  codexAccountProbe: (id: string, action: "test" | "refresh" | "enable", enabled?: boolean) =>
+    call<CodexProbeState>("codex_account_probe", { id, action, enabled }),
   /** Copy account archives across from CodexPlusPlus. */
   codexImportAccounts: () => call<CodexSwitchResult>("codex_import_accounts"),
   /** Adopt the current login without signing out. */

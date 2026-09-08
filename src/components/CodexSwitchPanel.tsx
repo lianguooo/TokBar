@@ -12,12 +12,14 @@ import {
 import {
   api,
   type CodexAccount,
+  type CodexProbeState,
   type CodexProvider,
   type CodexSwitchResult,
   type CodexSwitchState,
 } from "@/lib/api";
 import { useI18n } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
+import { CodexAccountProbe } from "@/components/CodexAccountProbe";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 
@@ -58,6 +60,41 @@ export function CodexSwitchPanel() {
   const [state, setState] = useState<CodexSwitchState | null>(null);
   const [loadError, setLoadError] = useState("");
   const [busy, setBusy] = useState(false);
+  const [probes, setProbes] = useState<Record<string, CodexProbeState>>({});
+  const [probeBusy, setProbeBusy] = useState<string | null>(null);
+  const probeRunning = useRef(false);
+  const loadProbes = useCallback(async () => {
+    try {
+      const next = await api.codexAccountProbeStates();
+      if (!probeRunning.current) setProbes(next);
+    } catch (error) {
+      setMessage({ ok: false, text: String(error) });
+    }
+  }, []);
+  useEffect(() => {
+    let cancelled = false;
+    let timer: ReturnType<typeof setTimeout>;
+    const poll = async () => {
+      if (!probeRunning.current) await loadProbes();
+      if (!cancelled) timer = setTimeout(poll, 15000);
+    };
+    void poll();
+    return () => { cancelled = true; clearTimeout(timer); };
+  }, [loadProbes]);
+  const runProbe = async (id: string, action: "test" | "refresh" | "enable", enabled?: boolean) => {
+    if (probeRunning.current) return;
+    probeRunning.current = true;
+    setProbeBusy(id);
+    try {
+      const result = await api.codexAccountProbe(id, action, enabled);
+      setProbes((previous) => ({ ...previous, [id]: result }));
+    } catch (error) {
+      setMessage({ ok: false, text: String(error) });
+    } finally {
+      probeRunning.current = false;
+      setProbeBusy(null);
+    }
+  };
   const [message, setMessage] = useState<{ ok: boolean; text: string } | null>(
     null,
   );
@@ -239,29 +276,33 @@ export function CodexSwitchPanel() {
 
       <Section title={t("codexSwitch.accounts")}>
         {state.accounts.map((account) => (
-          <AccountRow
-            key={account.id}
-            account={account}
-            state={state}
-            busy={busy}
-            confirmDelete={confirmDelete}
-            onUse={() =>
-              run(() => api.codexSwitchSelect("account", account.id))
-            }
-            onEdit={() =>
-              setForm({
-                kind: "account",
-                id: account.id,
-                name: account.name,
-                model: account.model,
-              })
-            }
-            onDelete={() =>
-              confirmDelete === account.id
-                ? run(() => api.codexAccountDelete(account.id))
-                : armDelete(account.id)
-            }
-          />
+          <div key={account.id} className="overflow-hidden rounded-lg border border-border [&>div:first-child]:border-0">
+            <AccountRow
+              account={account}
+              state={state}
+              busy={busy || probeBusy !== null}
+              confirmDelete={confirmDelete}
+              onUse={() =>
+                run(() => api.codexSwitchSelect("account", account.id))
+              }
+              onEdit={() =>
+                setForm({
+                  kind: "account",
+                  id: account.id,
+                  name: account.name,
+                  model: account.model,
+                })
+              }
+              onDelete={() =>
+                confirmDelete === account.id
+                  ? run(() => api.codexAccountDelete(account.id))
+                  : armDelete(account.id)
+              }
+            />
+            <CodexAccountProbe value={probes[account.id]} busy={probeBusy === account.id}
+              disabled={busy || probeBusy !== null}
+              onAction={(action, enabled) => void runProbe(account.id, action, enabled)} />
+          </div>
         ))}
 
         {state.pendingAccount && (

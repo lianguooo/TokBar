@@ -867,7 +867,7 @@ fn restore_file(path: &Path, bytes: Option<&[u8]>) {
 }
 
 /// Archive paths are derived from the generated id, never from user input.
-fn archive_path(store_dir: &Path, account_id: &str) -> PathBuf {
+pub(super) fn archive_path(store_dir: &Path, account_id: &str) -> PathBuf {
     store_dir
         .join(ACCOUNTS_DIR)
         .join(format!("{account_id}.auth.json"))
