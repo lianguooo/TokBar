@@ -28,11 +28,18 @@ export function CodexAccountProbe({ value, busy, disabled, onAction }: {
         </label>
       </div>
       <p className="text-muted-foreground">{t("codexProbe.hint")}</p>
+      {!value?.quota && <p className="text-muted-foreground">{t("codexProbe.noQuota")}</p>}
+      {value?.quota && <p className="text-muted-foreground">{t("codexProbe.source")}</p>}
+      {value?.quota && value.error && <p className="text-muted-foreground">{t("codexProbe.previous")}</p>}
+      {value?.quota && [value.quota.primary, value.quota.secondary].some((w) => w?.resetAt && w.resetAt * 1000 <= Date.now()) && (
+        <p className="text-muted-foreground">{t("codexProbe.expired")}</p>
+      )}
       {value?.quota && (
         <div className="flex flex-wrap gap-x-4 gap-y-1 text-muted-foreground">
           <span>{t("codexProbe.primary", { n: Number(value.quota.primary.remainingPercent.toFixed(1)) })}</span>
-          {value.quota.secondary && <span>{t("codexProbe.secondary", { n: Number(value.quota.secondary.remainingPercent.toFixed(1)) })}</span>}
+          {value.quota.secondary && <span>{t(value.quota.secondary.windowSeconds === 604800 ? "codexProbe.secondary" : "codexProbe.otherWindow", { n: Number(value.quota.secondary.remainingPercent.toFixed(1)) })}</span>}
           {value.quota.primary.resetAt && <span>{t("codexProbe.reset", { time: date(value.quota.primary.resetAt) })}</span>}
+          {value.quota.secondary?.resetAt && <span>{t("codexProbe.secondaryReset", { time: date(value.quota.secondary.resetAt) })}</span>}
           {value.checkedAt && <span>{t("codexProbe.checked", { time: date(value.checkedAt) })}</span>}
         </div>
       )}

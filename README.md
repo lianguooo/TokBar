@@ -40,9 +40,9 @@ It is not a chat client. It is the dashboard for where your tokens and money go,
 ## Features
 
 - **Multi-agent**: Claude Code, Codex CLI and Kimi CLI out of the box, with an adapter architecture ready for more
-- **Accurate costs**: tiered pricing (>200k token brackets), 5m/1h cache-write pricing, cache-read discounts, fast/priority tier multipliers
+- **API-equivalent estimates**: whole-request long-context pricing, 5m/1h cache-write pricing, cache-read discounts, fast/priority rates and missing-price warnings
 - **Menu bar ticker**: today's cost or token count right next to the clock
-- **5-hour billing blocks**: usage grouped into hour-aligned 5-hour windows matching Claude's session billing window, with live burn rate
+- **5-hour activity windows**: local usage grouping with live token rates; not official subscription reset windows
 - **Trends & breakdowns**: daily/weekly/monthly charts by agent, model, and token type
 - **Local & private**: everything is parsed and stored locally in SQLite; nothing leaves your machine
 - **Light & dark themes**, accent colors, and an English/中文 interface
@@ -136,3 +136,5 @@ Data flow: on launch (and every 60s) incrementally scan log directories → pars
 ## License
 
 [MIT](LICENSE)
+
+Dollar amounts are API-equivalent estimates or reported log amounts, not subscription credits or actual spending. See [pricing verification](docs/pricing-verification.md) for sources and limits.

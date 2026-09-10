@@ -42,9 +42,9 @@ export function QuickPanel() {
 
   const load = useCallback(async () => {
     const [today, month, blocks] = await Promise.all([
-      api.getOverview({ sinceMs: startOfToday() }),
-      api.getOverview({ sinceMs: startOfMonth() }),
-      api.getBlocks({ sinceMs: Date.now() - 86_400_000 }),
+      api.getOverview({ sinceMs: startOfToday(), costMode: "calculate" }),
+      api.getOverview({ sinceMs: startOfMonth(), costMode: "calculate" }),
+      api.getBlocks({ sinceMs: Date.now() - 86_400_000, costMode: "calculate" }),
     ]);
     setStats({
       todayCost: today.totals.cost,
@@ -136,6 +136,7 @@ export function QuickPanel() {
         <div className="mt-1 text-3xl font-bold tabular-nums text-primary">
           {stats ? formatLiveCost(stats.todayCost) : "—"}
         </div>
+        <p className="mt-1 text-xs text-muted-foreground">{t("billing.quickHint")}</p>
       </button>
 
       {/* Stats grid */}

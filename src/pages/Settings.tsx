@@ -160,7 +160,7 @@ export function SettingsPage({
   const inactive = sources.filter((s) => s.fileCount === 0);
 
   return (
-    <div className="max-w-3xl space-y-4">
+    <div className="w-full min-w-0 space-y-4">
       {/* Language + General: two compact cards side by side */}
       <div className="grid gap-4 sm:grid-cols-2">
         <Card>

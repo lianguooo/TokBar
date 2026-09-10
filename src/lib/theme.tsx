@@ -82,12 +82,12 @@ function applyTheme(mode: ThemeMode, accent: AccentKey) {
 
 function detectMode(): ThemeMode {
   const saved = localStorage.getItem(MODE_KEY);
-  return saved === "light" ? "light" : "dark";
+  return saved === "dark" ? "dark" : "light";
 }
 
 function detectAccent(): AccentKey {
   const saved = localStorage.getItem(ACCENT_KEY);
-  return saved && saved in ACCENTS ? (saved as AccentKey) : "amber";
+  return saved && saved in ACCENTS ? (saved as AccentKey) : "emerald";
 }
 
 interface ThemeValue {
@@ -98,8 +98,8 @@ interface ThemeValue {
 }
 
 const ThemeContext = createContext<ThemeValue>({
-  mode: "dark",
-  accent: "amber",
+  mode: "light",
+  accent: "emerald",
   setMode: () => {},
   setAccent: () => {},
 });

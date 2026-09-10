@@ -85,6 +85,7 @@ export interface SessionRow {
   totalTokens: number;
   requests: number;
   models: string;
+  cacheReadTokens?: number;
 }
 
 export interface ProjectRow {
@@ -111,6 +112,7 @@ export interface Block {
 }
 
 export interface ScanStats {
+  unpricedModels?: string[];
   filesTotal: number;
   filesParsed: number;
   filesRemoved: number;
@@ -193,6 +195,7 @@ export interface CodexProbeState {
   error: string | null;
 }
 export interface CodexQuotaWindow {
+  windowSeconds?: number | null;
   remainingPercent: number;
   resetAt: number | null;
 }

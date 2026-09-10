@@ -8,6 +8,8 @@ import {
 } from "react";
 import { onEvent } from "@/lib/api";
 import {
+  Info,
+  ChevronDown,
   BarChart3,
   Bot,
   Check,
@@ -101,7 +103,7 @@ function loadRange(): RangeKey {
 
 function loadCostMode(): CostMode {
   const v = localStorage.getItem(COST_MODE_KEY);
-  return v === "auto" || v === "calculate" || v === "display" ? v : "auto";
+  return v === "auto" || v === "calculate" || v === "display" ? v : "calculate";
 }
 
 function App() {
@@ -231,6 +233,26 @@ function App() {
           elsewhere) so data stays legible over the vibrancy. */}
       <div className="flex min-w-0 flex-1 flex-col bg-background">
         <UpdateBanner />
+        {!!lastScan?.unpricedModels?.length && (
+          <details className="group mx-6 mt-3 rounded-xl bg-muted/50 text-xs text-muted-foreground">
+            <summary className="flex cursor-pointer list-none items-center gap-2 rounded-xl px-3 py-2.5 transition-colors hover:bg-muted/70 focus-visible:outline-2 focus-visible:outline-ring [&::-webkit-details-marker]:hidden">
+              <Info className="h-4 w-4 shrink-0 text-amber-600 dark:text-amber-400" />
+              <span>{t("pricing.pending", { count: lastScan.unpricedModels.length })}</span>
+              <ChevronDown className="ml-auto h-3.5 w-3.5 transition-transform group-open:rotate-180" />
+            </summary>
+            <div className="space-y-3 px-3 pb-3 pt-1">
+              <p>{t("pricing.pendingHint")}</p>
+              <div className="flex flex-wrap gap-1.5">
+                {lastScan.unpricedModels.map((model) => (
+                  <span key={model} className="max-w-full break-all rounded-md bg-background/80 px-2 py-1 font-mono text-[11px]">{model}</span>
+                ))}
+              </div>
+              <Button variant="ghost" size="sm" className="h-7 px-2 text-xs" onClick={() => setPage("settings")}>
+                {t("pricing.openSettings")}
+              </Button>
+            </div>
+          </details>
+        )}
         <header
           data-tauri-drag-region
           className="flex items-center justify-between border-b border-border px-6 py-3"

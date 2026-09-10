@@ -90,8 +90,8 @@ fn pricing_covers_provider_switcher_models() {
     let cases = [
         ("kimi-k2.6", 9.5e-7),
         ("glm-5.1", 1.4e-6),
-        ("deepseek-v4-pro", 4.35e-7),
-        ("deepseek-v4-flash", 1.4e-7),
+        ("deepseek-v4-pro", 1.32e-6),
+        ("deepseek-v4-flash", 4.4e-7),
         ("MiniMax-M2.7", 3e-7),
         ("Pro/MiniMaxAI/MiniMax-M2.7", 3e-7),
         ("step-3.5-flash-2603", 1e-7),

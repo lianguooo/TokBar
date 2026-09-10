@@ -9,7 +9,7 @@ import {
 
 /** A flat-rate plan the user pays for (e.g. Claude Max $100/mo), pinned to
  *  the agent whose local usage it covers so we can price that usage at API
- *  rates and show the real ROI. */
+ *  rates for a reference comparison, not verified spending or savings. */
 export interface Subscription {
   id: string;
   name: string;

@@ -13,7 +13,7 @@ use crate::pricing::{ModelPricing, PricingMap};
 use crate::types::UsageRecord;
 
 /// Bump when parsing/pricing semantics change so cached entries rebuild.
-const SCHEMA_VERSION: i64 = 9;
+const SCHEMA_VERSION: i64 = 10;
 
 pub fn open(db_path: &Path) -> Result<Connection, String> {
     if let Some(parent) = db_path.parent() {
@@ -149,7 +149,10 @@ pub fn open(db_path: &Path) -> Result<Connection, String> {
     if version != SCHEMA_VERSION {
         // v8 adds cache-write accounting; v9 excludes incomplete spawned-thread
         // history. Rebuild Codex only; archives have no source to reconstruct.
-        let reset = if matches!(version, 7 | 8) {
+        let reset = if version == 9 {
+            // Reprice available logs without deleting facts whose source has disappeared.
+            "DELETE FROM scanned_files;"
+        } else if matches!(version, 7 | 8) {
             "DELETE FROM entries WHERE agent = 'codex'; DELETE FROM scanned_files WHERE agent = 'codex';"
         } else {
             "DELETE FROM entries; DELETE FROM scanned_files;"
@@ -182,6 +185,7 @@ pub struct ScanStats {
     pub files_removed: usize,
     pub entries_inserted: usize,
     pub duration_ms: u128,
+    pub unpriced_models: Vec<String>,
 }
 
 /// A file discovered on disk during the scan, with its stat metadata.
@@ -240,7 +244,9 @@ fn observe_codex_tier(guard: &Connection) -> Result<TierAxis, String> {
         .prepare("SELECT observed_at_ms, fast FROM codex_tier_history ORDER BY observed_at_ms ASC")
         .map_err(|e| e.to_string())?;
     let rows = stmt
-        .query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)? != 0)))
+        .query_map([], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)? != 0))
+        })
         .map_err(|e| e.to_string())?;
     Ok(TierAxis(rows.filter_map(Result::ok).collect()))
 }
@@ -334,7 +340,9 @@ pub fn scan_all(
                 .prepare("SELECT source_key, archived_through_ms FROM retention_tombstones")
                 .map_err(|e| e.to_string())?;
             let rows = stmt
-                .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)))
+                .query_map([], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+                })
                 .map_err(|e| e.to_string())?;
             rows.filter_map(Result::ok).collect()
         };
@@ -362,16 +370,13 @@ pub fn scan_all(
     let mut price_cache: HashMap<String, Option<ModelPricing>> = HashMap::new();
     let mut done = 0usize;
     for chunk in changed.chunks(WRITE_CHUNK) {
-        let mut batch: Vec<(&FileMeta, Vec<(UsageRecord, f64)>)> =
-            Vec::with_capacity(chunk.len());
+        let mut batch: Vec<(&FileMeta, Vec<(UsageRecord, f64)>)> = Vec::with_capacity(chunk.len());
         for &idx in chunk {
             let fm = &current[idx];
             let records = adapters::by_agent(fm.agent)
                 .map(|a| (a.parse_file)(&fm.file))
                 .unwrap_or_default();
-            let archived_through = tombstones
-                .get(&source_key(fm.agent, &fm.path))
-                .copied();
+            let archived_through = tombstones.get(&source_key(fm.agent, &fm.path)).copied();
             let priced = records
                 .into_iter()
                 .filter(|rec| archived_through.is_none_or(|through| rec.timestamp_ms > through))
@@ -390,8 +395,9 @@ pub fn scan_all(
                         Some(p) => p.as_ref().map_or(0.0, |p| calculate_cost_with(&rec, p)),
                         None => {
                             let resolved = pricing.resolve(&price_model);
-                            let cost =
-                                resolved.as_ref().map_or(0.0, |p| calculate_cost_with(&rec, p));
+                            let cost = resolved
+                                .as_ref()
+                                .map_or(0.0, |p| calculate_cost_with(&rec, p));
                             price_cache.insert(price_model, resolved);
                             cost
                         }
@@ -423,8 +429,47 @@ pub fn scan_all(
         stats.files_parsed += batch.len();
     }
 
+    stats.unpriced_models = unpriced_models(
+        &*conn.lock().map_err(|e| e.to_string())?,
+        pricing,
+        &tier_axis,
+    )?;
     stats.duration_ms = started.elapsed().as_millis();
     Ok(stats)
+}
+
+fn unpriced_models(
+    conn: &Connection,
+    pricing: &PricingMap,
+    tier_axis: &TierAxis,
+) -> Result<Vec<String>, String> {
+    let mut stmt = conn.prepare("SELECT DISTINCT model, agent, timestamp_ms FROM entries WHERE calculated_cost = 0 AND total_tokens > 0")
+            .map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)?,
+            ))
+        })
+        .map_err(|e| e.to_string())?;
+    let mut missing = HashSet::new();
+    let mut checked = HashSet::new();
+    for row in rows {
+        let (model, agent, ts) = row.map_err(|e| e.to_string())?;
+        let model = if agent == adapters::codex::AGENT && tier_axis.fast_at(ts) {
+            format!("{model}-fast")
+        } else {
+            model
+        };
+        if checked.insert(model.clone()) && pricing.resolve(&model).is_none() {
+            missing.insert(model);
+        }
+    }
+    let mut models: Vec<_> = missing.into_iter().collect();
+    models.sort();
+    Ok(models)
 }
 
 fn insert_record(
@@ -490,6 +535,73 @@ mod tests {
     /// A future nonzero Codex report must reach the persisted billing facts,
     /// not merely survive parsing. This fixture never touches the user's DB.
     #[test]
+    fn pricing_upgrade_keeps_facts_and_invalidates_only_scan_cache() {
+        let path =
+            std::env::temp_dir().join(format!("tokbar-pricing-upgrade-{}.db", std::process::id()));
+        let conn = open(&path).unwrap();
+        conn.execute(
+            "INSERT INTO scanned_files VALUES ('old', 'codex', 1, 1)",
+            [],
+        )
+        .unwrap();
+        conn.execute("INSERT INTO codex_tier_history VALUES (1, 1)", [])
+            .unwrap();
+        conn.execute_batch("PRAGMA user_version = 9").unwrap();
+        drop(conn);
+        let conn = open(&path).unwrap();
+        assert_eq!(
+            conn.query_row("SELECT COUNT(*) FROM scanned_files", [], |r| r
+                .get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            conn.query_row("SELECT COUNT(*) FROM codex_tier_history", [], |r| r
+                .get::<_, i64>(0))
+                .unwrap(),
+            1
+        );
+        drop(conn);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn missing_prices_remain_visible_on_unchanged_scans() {
+        let mut conn = open(Path::new(":memory:")).unwrap();
+        let tx = conn.transaction().unwrap();
+        let rec = UsageRecord {
+            agent: "codex".into(),
+            project: String::new(),
+            session_id: String::new(),
+            title: String::new(),
+            timestamp_ms: 10,
+            model: "gpt-99-unreleased".into(),
+            reasoning_effort: String::new(),
+            input_tokens: 100,
+            output_tokens: 10,
+            cache_creation_5m: 0,
+            cache_creation_1h: 0,
+            cache_read_tokens: 0,
+            cost_usd: None,
+            dedup_key: None,
+        };
+        insert_record(&tx, "missing", &rec, 0.0).unwrap();
+        tx.commit().unwrap();
+        let pricing = PricingMap::load(None);
+        for _ in 0..2 {
+            assert_eq!(
+                unpriced_models(&conn, &pricing, &TierAxis(vec![(1, true)])).unwrap(),
+                vec!["gpt-99-unreleased-fast"]
+            );
+        }
+        conn.execute("UPDATE entries SET model = 'gpt-6-astra'", [])
+            .unwrap();
+        assert!(unpriced_models(&conn, &pricing, &TierAxis(vec![(1, true)]))
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
     fn future_codex_cache_write_is_persisted_and_priced() {
         let path = std::env::temp_dir().join(format!(
             "tokbar-future-cache-write-{}.jsonl",
@@ -544,7 +656,7 @@ mod tests {
             (actual.0, actual.1, actual.2, actual.3, actual.4),
             (100, 600, 300, 100, 1100)
         );
-        assert!((actual.5 - 0.005675).abs() < 1e-12);
+        assert!((actual.5 - 0.00414).abs() < 1e-12);
         std::fs::remove_file(path).unwrap();
     }
 
@@ -664,8 +776,7 @@ mod tests {
         known.insert("b".to_string(), (1, 20)); // mtime changed -> reparse
         known.insert("gone".to_string(), (9, 9)); // vanished -> delete
         let (changed, deleted) = diff_files(&current, &known);
-        let changed_paths: Vec<&str> =
-            changed.iter().map(|&i| current[i].path.as_str()).collect();
+        let changed_paths: Vec<&str> = changed.iter().map(|&i| current[i].path.as_str()).collect();
         assert_eq!(changed_paths, vec!["b", "c"]);
         assert_eq!(deleted, vec!["gone".to_string()]);
     }

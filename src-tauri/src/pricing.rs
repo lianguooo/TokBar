@@ -1,9 +1,10 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 
+use chrono::{Datelike, Timelike};
 use serde::Deserialize;
 
-/// Embedded LiteLLM pricing snapshot (filtered to coding-agent models),
+/// Embedded LiteLLM token-pricing snapshot, including future vendors,
 /// same data source as ccusage: BerriAI/litellm model_prices_and_context_window.json
 const EMBEDDED_PRICING: &str = include_str!("../data/pricing-snapshot.json");
 
@@ -19,11 +20,11 @@ const LITELLM_URLS: &[&str] = &[
 pub const TIER_THRESHOLD: u64 = 200_000;
 
 /// Fast/priority service-tier cost multipliers, from ccusage
-/// fast-multiplier-overrides.json (LiteLLM does not carry these).
+/// used only when the price table lacks explicit priority rates.
 const FAST_EXACT: &[(&str, f64)] = &[
-    // GPT-5.6 family (Sol/Terra/Luna) — Codex Fast credit consumption 2.5x;
+    // Legacy fallback only; explicit API priority prices take precedence.
     // boundary matching below extends this to the -sol/-luna/-terra suffixes.
-    ("gpt-5.6", 2.5),
+    ("gpt-5.6", 2.0),
     ("gpt-5.5", 2.5),
     ("gpt-5.4", 2.0),
     ("gpt-5.3-codex", 2.0),
@@ -34,10 +35,15 @@ const FAST_PREFIX: &[(&str, f64)] = &[
     ("claude-opus-4-8", 2.0),
 ];
 
-#[derive(Debug, Clone, Copy, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 pub struct ModelPricing {
     #[serde(default)]
     pub input_cost_per_token: Option<f64>,
+    /// Preserve future LiteLLM tier/threshold fields without a model allowlist.
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, serde_json::Value>,
+    #[serde(skip)]
+    priority: bool,
     #[serde(default)]
     pub output_cost_per_token: Option<f64>,
     #[serde(default)]
@@ -89,7 +95,150 @@ impl ModelPricing {
                 *v *= mult;
             }
         }
+        for (key, value) in &mut self.extra {
+            if key.contains("cost") && !key.ends_with("_priority") {
+                if let Some(rate) = value.as_f64() {
+                    *value = serde_json::json!(rate * mult);
+                }
+            }
+        }
         self
+    }
+
+    /// Time-bounded official corrections for upstream lag and peak/off-peak rates.
+    pub fn at_timestamp(&self, timestamp_ms: i64) -> Self {
+        let mut p = self.clone();
+        if let Some(periods) = self
+            .extra
+            .get("tokbar_rate_periods")
+            .and_then(|v| v.as_array())
+        {
+            for period in periods {
+                let from = period["from_ms"].as_i64().unwrap_or(i64::MAX);
+                let until = period["until_ms"].as_i64().unwrap_or(i64::MAX);
+                if timestamp_ms >= from && timestamp_ms < until {
+                    if let Ok(mut correction) =
+                        serde_json::from_value::<ModelPricing>(period.clone())
+                    {
+                        correction.priority = self.priority;
+                        p = correction;
+                    }
+                }
+            }
+        }
+        if let Some(time) = chrono::DateTime::from_timestamp_millis(timestamp_ms) {
+            if let (Some(mult), Some(hours)) = (
+                p.extra
+                    .get("tokbar_off_peak_multiplier")
+                    .and_then(|v| v.as_f64()),
+                p.extra
+                    .get("tokbar_peak_utc_hours")
+                    .and_then(|v| v.as_array()),
+            ) {
+                let peak = time.weekday().num_days_from_monday() < 5
+                    && hours.iter().any(|v| v.as_u64() == Some(time.hour() as u64));
+                if !peak {
+                    p = p.scaled(mult);
+                }
+            }
+        }
+        p
+    }
+
+    /// Select rates using the entire prompt (including both cache buckets).
+    /// Thresholds are data, not model-specific code; all tokens use the selected rate.
+    pub fn for_prompt(&self, prompt_tokens: u64) -> Self {
+        let mut selected = self.clone();
+        let fields = [
+            "input_cost_per_token",
+            "output_cost_per_token",
+            "cache_creation_input_token_cost",
+            "cache_read_input_token_cost",
+            "cache_creation_input_token_cost_above_1hr",
+        ];
+        let bases = [
+            self.input(),
+            self.output(),
+            self.cache_create(),
+            self.cache_read(),
+            self.extra
+                .get("cache_creation_input_token_cost_above_1hr")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(self.input() * 2.0),
+        ];
+        let old = [
+            self.input_cost_per_token_above_200k_tokens,
+            self.output_cost_per_token_above_200k_tokens,
+            self.cache_creation_input_token_cost_above_200k_tokens,
+            self.cache_read_input_token_cost_above_200k_tokens,
+            None,
+        ];
+        let mut values = bases;
+        for (i, field) in fields.iter().enumerate() {
+            let select = |tier: &str, fallback: f64| {
+                let mut value = fallback;
+                let mut threshold = 0;
+                if tier.is_empty() && prompt_tokens > TIER_THRESHOLD {
+                    if let Some(rate) = old[i] {
+                        value = rate;
+                        threshold = TIER_THRESHOLD;
+                    }
+                }
+                for (key, v) in &self.extra {
+                    let Some(rest) = key.strip_prefix(&format!("{field}_above_")) else {
+                        continue;
+                    };
+                    let Some(number) = rest.strip_suffix(&format!("_tokens{tier}")) else {
+                        continue;
+                    };
+                    let parsed = number
+                        .strip_suffix('k')
+                        .and_then(|n| n.parse::<u64>().ok())
+                        .and_then(|n| n.checked_mul(1000))
+                        .or_else(|| number.parse().ok());
+                    if let (Some(n), Some(rate)) = (parsed, v.as_f64()) {
+                        if prompt_tokens > n && n >= threshold {
+                            threshold = n;
+                            value = rate;
+                        }
+                    }
+                }
+                value
+            };
+            // Missing cache rates retain the existing cache/input ratio at the
+            // selected input tier, instead of accidentally using standard input.
+            let cache_fallback = if i >= 2 && bases[0] > 0.0 {
+                bases[i] * values[0] / bases[0]
+            } else {
+                bases[i]
+            };
+            if self.priority {
+                let priority_base = self
+                    .extra
+                    .get(&format!("{field}_priority"))
+                    .and_then(|v| v.as_f64());
+                let fallback = if let Some(priority_base) = priority_base {
+                    if bases[i] > 0.0 {
+                        select("", bases[i]) * priority_base / bases[i]
+                    } else {
+                        priority_base
+                    }
+                } else {
+                    cache_fallback
+                };
+                values[i] = select("_priority", fallback);
+            } else {
+                values[i] = select("", cache_fallback);
+            }
+        }
+        selected.input_cost_per_token = Some(values[0]);
+        selected.output_cost_per_token = Some(values[1]);
+        selected.cache_creation_input_token_cost = Some(values[2]);
+        selected.cache_read_input_token_cost = Some(values[3]);
+        selected
+            .extra
+            .insert("tokbar_cache_1h".into(), serde_json::json!(values[4]));
+        selected
     }
 }
 
@@ -132,6 +281,8 @@ const fn rates(
     cache_read: Option<f64>,
 ) -> ModelPricing {
     ModelPricing {
+        extra: BTreeMap::new(),
+        priority: false,
         input_cost_per_token: Some(input),
         output_cost_per_token: Some(output),
         cache_creation_input_token_cost: cache_create,
@@ -154,21 +305,42 @@ const fn rates(
 const BUILTIN_PRICING: &[(&str, ModelPricing)] = &[
     // Official Anthropic pricing. cache write = 1.25x input, cache read = 0.1x
     // input, matching the LiteLLM snapshot's Opus/Sonnet entries.
-    ("claude-fable-5", rates(1e-5, 5e-5, Some(1.25e-5), Some(1e-6))),
+    (
+        "claude-fable-5",
+        rates(1e-5, 5e-5, Some(1.25e-5), Some(1e-6)),
+    ),
     // Opus 5 lists at Opus 4.8 rates ($5 / $25 per 1M).
-    ("claude-opus-5", rates(5e-6, 2.5e-5, Some(6.25e-6), Some(5e-7))),
-    // Sonnet 5 lists at Sonnet 4.5 rates ($3 / $15 per 1M).
-    ("claude-sonnet-5", rates(3e-6, 1.5e-5, Some(3.75e-6), Some(3e-7))),
+    (
+        "claude-opus-5",
+        rates(5e-6, 2.5e-5, Some(6.25e-6), Some(5e-7)),
+    ),
+    // Sonnet 5 standard pricing ($2 / $10 per 1M).
+    (
+        "claude-sonnet-5",
+        rates(2e-6, 1e-5, Some(2.5e-6), Some(2e-7)),
+    ),
     // Kimi for-coding plan = k2.6 rates, ccusage parity.
     // https://platform.kimi.ai/docs/pricing/chat-k26
-    ("kimi-for-coding", rates(9.5e-7, 4e-6, Some(1.1875e-6), Some(1.6e-7))),
-    ("kimi-k2.6", rates(9.5e-7, 4e-6, Some(1.1875e-6), Some(1.6e-7))),
+    (
+        "kimi-for-coding",
+        rates(9.5e-7, 4e-6, Some(1.1875e-6), Some(1.6e-7)),
+    ),
+    (
+        "kimi-k2.6",
+        rates(9.5e-7, 4e-6, Some(1.1875e-6), Some(1.6e-7)),
+    ),
     // Z.ai GLM-5.1 list price ($1.40 / $4.40 per 1M).
     ("glm-5.1", rates(1.4e-6, 4.4e-6, None, None)),
     // DeepSeek V4 (api-docs.deepseek.com/quick_start/pricing); cache
     // writes carry no surcharge, so write = input rate.
-    ("deepseek-v4-pro", rates(4.35e-7, 8.7e-7, Some(4.35e-7), Some(3.625e-9))),
-    ("deepseek-v4-flash", rates(1.4e-7, 2.8e-7, Some(1.4e-7), Some(2.8e-9))),
+    (
+        "deepseek-v4-pro",
+        rates(4.35e-7, 8.7e-7, Some(4.35e-7), Some(3.625e-9)),
+    ),
+    (
+        "deepseek-v4-flash",
+        rates(1.4e-7, 2.8e-7, Some(1.4e-7), Some(2.8e-9)),
+    ),
     // MiniMax M2.7 list price ($0.30 / $1.20, cache read $0.059 per 1M).
     ("MiniMax-M2.7", rates(3e-7, 1.2e-6, None, Some(5.9e-8))),
     // StepFun Step-3.5-Flash ($0.10 / $0.30, cache read $0.02 per 1M);
@@ -182,17 +354,58 @@ impl PricingMap {
     /// Load embedded snapshot, then overlay a cached online refresh if present.
     pub fn load(cache_dir: Option<PathBuf>) -> Self {
         let mut entries: HashMap<String, ModelPricing> =
-            serde_json::from_str(EMBEDDED_PRICING).unwrap_or_default();
+            parse_litellm(EMBEDDED_PRICING).unwrap_or_default();
         if let Some(dir) = cache_dir {
             let cache_file = dir.join("litellm-pricing.json");
-            if let Ok(text) = std::fs::read_to_string(&cache_file) {
+            let baseline = serde_json::from_str::<serde_json::Value>(EMBEDDED_PRICING)
+                .ok()
+                .and_then(|v| v["_tokbar_snapshot_timestamp"].as_u64())
+                .unwrap_or(0);
+            let cache_is_newer = std::fs::metadata(&cache_file)
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .is_some_and(|t| t.as_secs() >= baseline);
+            if let Ok(text) = std::fs::read_to_string(&cache_file).and_then(|text| {
+                if cache_is_newer {
+                    Ok(text)
+                } else {
+                    Err(std::io::ErrorKind::InvalidData.into())
+                }
+            }) {
                 if let Ok(map) = parse_litellm(&text) {
                     entries.extend(map);
                 }
             }
         }
         for (model, pricing) in BUILTIN_PRICING {
-            entries.entry((*model).to_string()).or_insert(*pricing);
+            entries
+                .entry((*model).to_string())
+                .or_insert_with(|| pricing.clone());
+        }
+        let corrections: serde_json::Value =
+            serde_json::from_str(include_str!("../data/pricing-corrections.json"))
+                .expect("valid bundled official corrections");
+        if let Some(corrections) = corrections.as_object() {
+            for (model, periods) in corrections {
+                if !periods.is_array() {
+                    continue;
+                }
+                let entry = entries.entry(model.clone()).or_insert_with(|| {
+                    serde_json::from_value(periods[0].clone()).expect("valid correction rates")
+                });
+                entry
+                    .extra
+                    .insert("tokbar_rate_periods".into(), periods.clone());
+            }
+        }
+        // Auto-review uses Luna for API-equivalent estimates. Resolve after the
+        // cache overlay so daily updates propagate, while explicit rates win.
+        // https://github.com/openai/codex/blob/main/codex-rs/model-provider/src/provider.rs
+        if !entries.contains_key("codex-auto-review") {
+            if let Some(luna) = entries.get("gpt-5.6-luna").cloned() {
+                entries.insert("codex-auto-review".into(), luna);
+            }
         }
         Self { entries }
     }
@@ -223,14 +436,27 @@ impl PricingMap {
             serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&body)
                 .map_err(|e| e.to_string())?
                 .into_iter()
-                .filter(|(k, _)| is_relevant_model(k))
+                .filter(|(_, v)| valid_price(v))
                 .collect();
         let count = subset.len();
+        if count == 0 {
+            return Err("Price download contains no valid token prices".into());
+        }
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(|e| e.to_string())?
+            .as_nanos();
+        let temporary = cache_dir.join(format!(
+            "litellm-pricing-{}-{nonce}.tmp",
+            std::process::id()
+        ));
         std::fs::write(
-            cache_dir.join("litellm-pricing.json"),
+            &temporary,
             serde_json::to_string(&subset).map_err(|e| e.to_string())?,
         )
         .map_err(|e| e.to_string())?;
+        std::fs::rename(temporary, cache_dir.join("litellm-pricing.json"))
+            .map_err(|e| e.to_string())?;
         Ok(count)
     }
 
@@ -239,15 +465,30 @@ impl PricingMap {
     /// model's rates scaled by the fast multiplier.
     pub fn resolve(&self, model: &str) -> Option<ModelPricing> {
         if let Some(base) = model.strip_suffix("-fast") {
-            return self
-                .find(base)
-                .map(|p| p.scaled(fast_multiplier_for(base)));
+            return self.find(base).and_then(|p| {
+                if p.extra
+                    .get("input_cost_per_token_priority")
+                    .and_then(|v| v.as_f64())
+                    .is_some()
+                    && p.extra
+                        .get("output_cost_per_token_priority")
+                        .and_then(|v| v.as_f64())
+                        .is_some()
+                {
+                    let mut p = p.clone();
+                    p.priority = true;
+                    Some(p)
+                } else {
+                    let multiplier = fast_multiplier_for(base);
+                    (multiplier != 1.0).then(|| p.clone().scaled(multiplier))
+                }
+            });
         }
-        self.find(model).copied()
+        self.find(model).cloned()
     }
 
-    /// Three-tier model matching, ported from ccusage pricing.rs:
-    /// exact -> normalized (./@ -> -) -> boundary-aware substring, longest match wins.
+    /// Exact provider prices first, then provider aliases, normalized names,
+    /// and dated snapshots. Never infer the price of a new named variant.
     pub fn find(&self, model: &str) -> Option<&ModelPricing> {
         if model.is_empty() || model == "<synthetic>" {
             return None;
@@ -259,28 +500,56 @@ impl PricingMap {
         if let Some(p) = self.entries.get(&normalized) {
             return Some(p);
         }
-        let mut best: Option<(&String, &ModelPricing)> = None;
-        for (key, pricing) in &self.entries {
-            let key_norm = normalize_model(key);
-            let matched = contains_at_boundary(model, key)
-                || contains_at_boundary(key, model)
-                || contains_at_boundary(&normalized, &key_norm)
-                || contains_at_boundary(&key_norm, &normalized);
-            if matched {
-                match best {
-                    Some((bk, _)) if bk.len() >= key.len() => {}
-                    _ => best = Some((key, pricing)),
-                }
+        if let Some((_, bare)) = model.rsplit_once('/') {
+            if let Some(p) = self.find(bare) {
+                return Some(p);
             }
         }
-        best.map(|(_, p)| p)
+        let mut matches: Vec<_> = self
+            .entries
+            .iter()
+            .filter(|(key, _)| {
+                let key = normalize_model(key);
+                if key == normalized {
+                    return true;
+                }
+                normalized.strip_prefix(&(key + "-")).is_some_and(|suffix| {
+                    // Only date snapshots inherit a price. New named variants must have their own entry.
+                    (suffix.len() == 4 || suffix.len() == 8 || suffix.len() == 10)
+                        && suffix.chars().all(|c| c.is_ascii_digit() || c == '-')
+                })
+            })
+            .collect();
+        matches.sort_by(|(a, _), (b, _)| b.len().cmp(&a.len()).then(a.cmp(b)));
+        matches.first().map(|(_, p)| *p)
     }
+}
+
+fn valid_price(v: &serde_json::Value) -> bool {
+    let Some(obj) = v.as_object() else {
+        return false;
+    };
+    ["input_cost_per_token", "output_cost_per_token"]
+        .iter()
+        .all(|k| {
+            obj.get(*k)
+                .and_then(|v| v.as_f64())
+                .is_some_and(|n| n.is_finite() && n >= 0.0)
+        })
+        && obj
+            .iter()
+            .filter(|(k, _)| k.contains("cost_per_token") || k.starts_with("cache_"))
+            .filter(|(_, v)| v.is_number())
+            .all(|(_, v)| v.as_f64().is_some_and(|n| n.is_finite() && n >= 0.0))
 }
 
 fn parse_litellm(text: &str) -> Result<HashMap<String, ModelPricing>, serde_json::Error> {
     let raw: serde_json::Map<String, serde_json::Value> = serde_json::from_str(text)?;
     let mut out = HashMap::new();
     for (k, v) in raw {
+        if !valid_price(&v) {
+            continue;
+        }
         if let Ok(p) = serde_json::from_value::<ModelPricing>(v) {
             if p.input_cost_per_token.is_some() || p.output_cost_per_token.is_some() {
                 out.insert(k, p);
@@ -288,22 +557,6 @@ fn parse_litellm(text: &str) -> Result<HashMap<String, ModelPricing>, serde_json
         }
     }
     Ok(out)
-}
-
-fn is_relevant_model(key: &str) -> bool {
-    let k = key.to_ascii_lowercase();
-    [
-        "claude", "gpt", "o1", "o3", "o4", "codex", "gemini", "chatgpt", "kimi", "moonshot",
-        "minimax", "glm", "qwen", "deepseek", "step", "longcat", "meituan", "z-ai", "zai",
-        "zhipu",
-    ]
-    .iter()
-    .any(|p| {
-        k.starts_with(p)
-            || k.starts_with(&format!("anthropic/{p}"))
-            || k.starts_with(&format!("moonshot/{p}"))
-            || k.starts_with(&format!("openrouter/{p}"))
-    })
 }
 
 fn normalize_model(model: &str) -> String {
@@ -339,15 +592,153 @@ mod tests {
     use super::*;
 
     #[test]
+    fn auto_review_inherits_luna_standard_fast_and_long_context() {
+        let map = PricingMap::load(None);
+        for suffix in ["", "-fast"] {
+            for prompt in [0, 272_001] {
+                let review = map.resolve(&format!("codex-auto-review{suffix}")).unwrap().for_prompt(prompt);
+                let luna = map.resolve(&format!("gpt-5.6-luna{suffix}")).unwrap().for_prompt(prompt);
+                assert_eq!(review.input_cost_per_token, luna.input_cost_per_token);
+                assert_eq!(review.output_cost_per_token, luna.output_cost_per_token);
+                assert_eq!(review.cache_read_input_token_cost, luna.cache_read_input_token_cost);
+                assert_eq!(review.cache_creation_input_token_cost, luna.cache_creation_input_token_cost);
+                assert_eq!(review.extra, luna.extra);
+            }
+        }
+    }
+
+    #[test]
+    fn old_cache_cannot_override_new_snapshot_but_new_vendors_can_refresh() {
+        let dir = std::env::temp_dir().join(format!("tokbar-price-cache-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("litellm-pricing.json");
+        std::fs::write(
+            &file,
+            r#"{"gpt-5.6-sol":{"input_cost_per_token":0.000005,"output_cost_per_token":0.00003}}"#,
+        )
+        .unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&file)
+            .unwrap()
+            .set_times(std::fs::FileTimes::new().set_modified(std::time::UNIX_EPOCH))
+            .unwrap();
+        assert_eq!(
+            PricingMap::load(Some(dir.clone()))
+                .resolve("gpt-5.6-sol")
+                .unwrap()
+                .input(),
+            4e-6
+        );
+        std::fs::write(&file, r#"{"new-vendor-model":{"input_cost_per_token":0.000007,"output_cost_per_token":0.00001}}"#).unwrap();
+        assert_eq!(
+            PricingMap::load(Some(dir.clone()))
+                .resolve("new-vendor-model")
+                .unwrap()
+                .input(),
+            7e-6
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn one_hour_cache_uses_published_long_context_rate() {
+        let p: ModelPricing = serde_json::from_str(
+            r#"{
+            "input_cost_per_token":1,"output_cost_per_token":2,
+            "cache_creation_input_token_cost_above_1hr":3,
+            "cache_creation_input_token_cost_above_1hr_above_200k_tokens":7
+        }"#,
+        )
+        .unwrap();
+        assert_eq!(
+            p.for_prompt(200_000).extra["tokbar_cache_1h"].as_f64(),
+            Some(3.0)
+        );
+        assert_eq!(
+            p.for_prompt(200_001).extra["tokbar_cache_1h"].as_f64(),
+            Some(7.0)
+        );
+    }
+
+    #[test]
+    fn unknown_variants_do_not_inherit_unrelated_prices() {
+        let map = PricingMap::load(None);
+        assert!(map.resolve("gpt-6-astra-unreleased").is_none());
+        assert!(map.resolve("gpt-99-new").is_none());
+        assert!(map.resolve("claude-sonnet").is_none());
+        assert!(map.resolve("gpt-6-astra-2026-09-01").is_some());
+        let map = PricingMap {
+            entries: HashMap::from([("new-model".into(), rates(1.0, 2.0, None, None))]),
+        };
+        assert!(map.resolve("new-model-fast").is_none());
+    }
+
+    #[test]
+    fn future_vendor_priority_and_threshold_are_data_driven() {
+        let entries = parse_litellm(
+            r#"{"future-vendor-model":{
+            "input_cost_per_token":1,"output_cost_per_token":3,
+            "input_cost_per_token_priority":2,"output_cost_per_token_priority":9,
+            "cache_read_input_token_cost_priority":0.2,
+            "input_cost_per_token_above_350k_tokens_priority":4,
+            "output_cost_per_token_above_350k_tokens_priority":12
+        }}"#,
+        )
+        .unwrap();
+        let map = PricingMap { entries };
+        let p = map.resolve("future-vendor-model-fast").unwrap();
+        assert_eq!(p.for_prompt(350_000).input(), 2.0);
+        assert_eq!(p.for_prompt(350_001).input(), 4.0);
+        assert_eq!(p.for_prompt(350_001).output(), 12.0);
+        assert_eq!(p.for_prompt(350_001).cache_create(), 5.0);
+    }
+
+    #[test]
+    fn invalid_price_entries_are_not_treated_as_free() {
+        let entries = parse_litellm(
+            r#"{
+            "bad":{"input_cost_per_token":-1,"output_cost_per_token":1},
+            "missing":{"input_cost_per_token":1},
+            "free":{"input_cost_per_token":0,"output_cost_per_token":0}
+        }"#,
+        )
+        .unwrap();
+        assert_eq!(entries.len(), 1);
+        assert!(entries.contains_key("free"));
+    }
+
+    #[test]
+    fn current_fast_rates_and_long_context_fallback() {
+        let map = PricingMap::load(None);
+        for name in [
+            "gpt-6-astra",
+            "gpt-5.6-sol",
+            "gpt-5.6-terra",
+            "gpt-5.6-luna",
+        ] {
+            let standard = map.resolve(name).unwrap().for_prompt(0);
+            let fast = map.resolve(&format!("{name}-fast")).unwrap();
+            assert!((fast.for_prompt(0).input() - standard.input() * 2.0).abs() < 1e-12);
+            assert!((fast.for_prompt(272_001).input() - standard.input() * 4.0).abs() < 1e-12);
+            assert!((fast.for_prompt(272_001).output() - standard.output() * 3.0).abs() < 1e-12);
+        }
+        // Older tables carry priority base prices but only standard long-context fields.
+        let p = map.resolve("gpt-5.5-fast").unwrap().for_prompt(272_001);
+        assert!((p.input() - 25e-6).abs() < 1e-12);
+        assert!((p.output() - 112.5e-6).abs() < 1e-12);
+    }
+
+    #[test]
     fn fast_multiplier_covers_codex_suffixed_names() {
         // Exact family names.
-        assert_eq!(fast_multiplier_for("gpt-5.6"), 2.5);
+        assert_eq!(fast_multiplier_for("gpt-5.6"), 2.0);
         assert_eq!(fast_multiplier_for("gpt-5.5"), 2.5);
         assert_eq!(fast_multiplier_for("gpt-5.4"), 2.0);
         // Codex / variant suffixes must inherit the base multiplier.
-        assert_eq!(fast_multiplier_for("gpt-5.6-sol"), 2.5);
-        assert_eq!(fast_multiplier_for("gpt-5.6-luna"), 2.5);
-        assert_eq!(fast_multiplier_for("gpt-5.6-terra"), 2.5);
+        assert_eq!(fast_multiplier_for("gpt-5.6-sol"), 2.0);
+        assert_eq!(fast_multiplier_for("gpt-5.6-luna"), 2.0);
+        assert_eq!(fast_multiplier_for("gpt-5.6-terra"), 2.0);
         assert_eq!(fast_multiplier_for("gpt-5.5-codex"), 2.5);
         assert_eq!(fast_multiplier_for("gpt-5.4-codex"), 2.0);
         // Unlisted models carry no published multiplier.
@@ -361,8 +752,8 @@ mod tests {
         // baseline silently lacking the gpt-5.6 family users run today.
         let map = PricingMap::load(None);
         let sol = map.find("gpt-5.6-sol").expect("gpt-5.6-sol in snapshot");
-        assert_eq!(sol.input(), 5e-6);
-        assert_eq!(sol.output(), 3e-5);
+        assert_eq!(sol.input(), 4e-6);
+        assert_eq!(sol.output(), 2e-5);
         assert!(map.find("gpt-5.6-luna").is_some());
     }
 
@@ -376,9 +767,9 @@ mod tests {
         assert_eq!(opus.output(), 2.5e-5);
         assert_eq!(opus.cache_read(), 5e-7);
         let sonnet = map.resolve("claude-sonnet-5").expect("sonnet-5 priced");
-        assert_eq!(sonnet.input(), 3e-6);
-        assert_eq!(sonnet.output(), 1.5e-5);
-        assert_eq!(sonnet.cache_read(), 3e-7);
+        assert_eq!(sonnet.input(), 2e-6);
+        assert_eq!(sonnet.output(), 1e-5);
+        assert_eq!(sonnet.cache_read(), 2e-7);
     }
 
     #[test]
@@ -389,7 +780,7 @@ mod tests {
 
         let base = map.resolve("gpt-5.6-sol").unwrap();
         let fast = map.resolve("gpt-5.6-sol-fast").unwrap();
-        assert_eq!(fast.input(), base.input() * 2.5);
-        assert_eq!(fast.output(), base.output() * 2.5);
+        assert_eq!(fast.input(), base.input() * 2.0);
+        assert_eq!(fast.output(), base.output() * 2.0);
     }
 }

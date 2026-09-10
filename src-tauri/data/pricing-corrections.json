@@ -1,0 +1,98 @@
+{
+  "_source": "https://api-docs.deepseek.com/quick_start/pricing/",
+  "_verified": "2026-09-10",
+  "deepseek-v4-pro": [
+    {
+      "from_ms": 1788998400000,
+      "until_ms": 1789358400000,
+      "input_cost_per_token": 1.32e-06,
+      "output_cost_per_token": 3.96e-06,
+      "cache_read_input_token_cost": 4.4e-08,
+      "cache_creation_input_token_cost": 0,
+      "tokbar_off_peak_multiplier": 0.5,
+      "tokbar_peak_utc_hours": [
+        1,
+        2,
+        3,
+        6,
+        7,
+        8,
+        9
+      ]
+    },
+    {
+      "from_ms": 1789358400000,
+      "input_cost_per_token": 3e-07,
+      "output_cost_per_token": 1.2e-06,
+      "cache_read_input_token_cost": 6e-09,
+      "cache_creation_input_token_cost": 0,
+      "tokbar_off_peak_multiplier": 0.5,
+      "tokbar_peak_utc_hours": [
+        1,
+        2,
+        3,
+        6,
+        7,
+        8,
+        9
+      ]
+    }
+  ],
+  "deepseek-v4-flash": [
+    {
+      "from_ms": 1788998400000,
+      "input_cost_per_token": 3e-07,
+      "output_cost_per_token": 1.2e-06,
+      "cache_read_input_token_cost": 6e-09,
+      "cache_creation_input_token_cost": 0,
+      "tokbar_off_peak_multiplier": 0.5,
+      "tokbar_peak_utc_hours": [
+        1,
+        2,
+        3,
+        6,
+        7,
+        8,
+        9
+      ]
+    }
+  ],
+  "deepseek-flash": [
+    {
+      "from_ms": 1788998400000,
+      "input_cost_per_token": 3e-07,
+      "output_cost_per_token": 1.2e-06,
+      "cache_read_input_token_cost": 6e-09,
+      "cache_creation_input_token_cost": 0,
+      "tokbar_off_peak_multiplier": 0.5,
+      "tokbar_peak_utc_hours": [
+        1,
+        2,
+        3,
+        6,
+        7,
+        8,
+        9
+      ]
+    }
+  ],
+  "deepseek-v4-flash-vision-exp": [
+    {
+      "from_ms": 1788998400000,
+      "input_cost_per_token": 3e-07,
+      "output_cost_per_token": 1.2e-06,
+      "cache_read_input_token_cost": 6e-09,
+      "cache_creation_input_token_cost": 0,
+      "tokbar_off_peak_multiplier": 0.5,
+      "tokbar_peak_utc_hours": [
+        1,
+        2,
+        3,
+        6,
+        7,
+        8,
+        9
+      ]
+    }
+  ]
+}

@@ -57,7 +57,7 @@ export function OverviewPage({
   const [daily, setDaily] = useState<DailyRow[]>([]);
   const [models, setModels] = useState<ModelRow[]>([]);
   const [projects, setProjects] = useState<ProjectRow[]>([]);
-  const [monthByAgent, setMonthByAgent] = useState<AgentBreakdown[]>([]);
+  const [monthByAgent, setMonthByAgent] = useState<AgentBreakdown[] | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(false);
   const [attempt, setAttempt] = useState(0);
@@ -68,6 +68,7 @@ export function OverviewPage({
   useEffect(() => {
     if (subscriptions.length === 0) return;
     let cancelled = false;
+    setMonthByAgent(null);
     api
       .getOverview({ sinceMs: startOfMonth(), costMode: "calculate" })
       .then((o) => !cancelled && setMonthByAgent(o.byAgent))

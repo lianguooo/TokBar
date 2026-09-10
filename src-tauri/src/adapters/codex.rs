@@ -494,8 +494,8 @@ mod tests {
         let prices = crate::pricing::PricingMap::load(None);
         let pricing = prices.resolve("gpt-5.6-sol").unwrap();
         let cost = crate::cost::calculate_cost_with(&records[0], &pricing);
-        // $5 input, $0.5 read, $6.25 write, $30 output per million.
-        assert!((cost - 0.005675).abs() < 1e-12);
+        // $4 input, $0.4 read, $5 write, $20 output per million.
+        assert!((cost - 0.00414).abs() < 1e-12);
     }
 
     #[test]

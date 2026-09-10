@@ -363,6 +363,11 @@ pub fn models(
     Ok(rows)
 }
 
+// Match the same historical tier observation used when calculating cost.
+const SESSION_MODEL: &str = "CASE WHEN agent = 'codex' AND model NOT LIKE '%-fast'
+ AND COALESCE((SELECT fast FROM codex_tier_history WHERE observed_at_ms <= entries.timestamp_ms
+ ORDER BY observed_at_ms DESC LIMIT 1), 0) = 1 THEN model || '-fast' ELSE model END";
+
 /// Per-model breakdown for one session (expandable session detail).
 pub fn session_models(
     conn: &Connection,
@@ -371,14 +376,15 @@ pub fn session_models(
     mode: CostMode,
 ) -> Result<Vec<ModelRow>, String> {
     let cost = cost_expr(mode);
+    let display_model = SESSION_MODEL;
     let mut stmt = conn
         .prepare(&format!(
-            "SELECT model, COALESCE(SUM({cost}),0),
+            "SELECT {display_model} AS display_model, COALESCE(SUM({cost}),0),
                     COALESCE(SUM(input_tokens),0), COALESCE(SUM(output_tokens),0),
                     COALESCE(SUM(cache_creation_5m + cache_creation_1h),0),
                     COALESCE(SUM(cache_read_tokens),0), COALESCE(SUM(total_tokens),0), COUNT(*)
              FROM entries WHERE agent = ?1 AND session_id = ?2
-             GROUP BY model ORDER BY 2 DESC"
+             GROUP BY display_model ORDER BY 2 DESC"
         ))
         .map_err(|e| e.to_string())?;
     let rows = stmt
@@ -414,6 +420,7 @@ pub struct SessionRow {
     pub total_tokens: i64,
     pub requests: i64,
     pub models: String,
+    pub cache_read_tokens: i64,
 }
 
 pub fn sessions(
@@ -424,6 +431,7 @@ pub fn sessions(
     limit: i64,
 ) -> Result<Vec<SessionRow>, String> {
     let cost = cost_expr(mode);
+    let display_model = SESSION_MODEL;
     let range = range_clause(since_ms, until_ms);
     // 会话页按模型与思考强度去重展示，空强度仍保持原模型名称。
     let mut stmt = conn
@@ -431,9 +439,9 @@ pub fn sessions(
             "SELECT session_id, agent, project, MAX(title), MIN(timestamp_ms), MAX(timestamp_ms),
                     COALESCE(SUM({cost}),0), COALESCE(SUM(total_tokens),0), COUNT(*),
                     GROUP_CONCAT(DISTINCT CASE
-                        WHEN reasoning_effort = '' THEN model
-                        ELSE model || '·' || reasoning_effort
-                    END)
+                        WHEN reasoning_effort = '' THEN {display_model}
+                        ELSE ({display_model}) || '·' || reasoning_effort
+                    END), COALESCE(SUM(cache_read_tokens),0)
              FROM entries WHERE {range}
              GROUP BY agent, session_id ORDER BY MAX(timestamp_ms) DESC LIMIT ?1"
         ))
@@ -451,6 +459,7 @@ pub fn sessions(
                 total_tokens: row.get(7)?,
                 requests: row.get(8)?,
                 models: row.get::<_, Option<String>>(9)?.unwrap_or_default(),
+                cache_read_tokens: row.get(10)?,
             })
         })
         .map_err(|e| e.to_string())?
@@ -680,6 +689,24 @@ mod tests {
         )
         .unwrap();
         conn
+    }
+
+    #[test]
+    fn session_fast_uses_historical_tier_and_preserves_cache_totals() {
+        let conn = analytics_conn();
+        conn.execute_batch("CREATE TABLE codex_tier_history (observed_at_ms INTEGER, fast INTEGER);
+            INSERT INTO codex_tier_history VALUES (2100,1),(3100,0);
+            INSERT INTO entries SELECT agent,session_id,project,title,2500,date_local,model,reasoning_effort,
+              input_tokens,output_tokens,cache_creation_5m,cache_creation_1h,cache_read_tokens,total_tokens,cost_usd,calculated_cost FROM entries;").unwrap();
+        let rows = sessions(&conn, None, None, CostMode::Calculate, 100).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].cache_read_tokens, 10);
+        assert_eq!(rows[0].total_tokens, 84);
+        assert!(rows[0].models.split(',').any(|m| m == "gpt-live-fast"));
+        assert!(rows[0].models.split(',').any(|m| m == "gpt-live"));
+        let details = session_models(&conn, "codex", "live-session", CostMode::Calculate).unwrap();
+        assert_eq!(details.len(), 2);
+        assert!(details.iter().any(|m| m.model == "gpt-live-fast" && m.cache_read_tokens == 5));
     }
 
     #[test]

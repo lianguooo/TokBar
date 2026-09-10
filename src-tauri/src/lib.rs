@@ -195,11 +195,11 @@ fn tray_usage_for_date(conn: &rusqlite::Connection, date: &str) -> rusqlite::Res
     conn.query_row(
         "SELECT COALESCE(SUM(cost),0), COALESCE(SUM(tokens),0)
          FROM (
-           SELECT COALESCE(cost_usd, calculated_cost) AS cost,
+           SELECT calculated_cost AS cost,
                   total_tokens AS tokens
            FROM entries WHERE date_local = ?1
            UNION ALL
-           SELECT cost_auto AS cost, total_tokens AS tokens
+           SELECT cost_calculate AS cost, total_tokens AS tokens
            FROM usage_archive WHERE date_local = ?1
          )",
         [date],
@@ -230,7 +230,7 @@ fn update_tray_title(app: &tauri::AppHandle, state: &tauri::State<AppState>) {
         };
         let _ = tray.set_title(Some(title));
         let _ = tray.set_tooltip(Some(format!(
-            "TokBar — today {} / {}",
+            "TokBar — today: API estimate {} / {} tokens (not subscription usage)",
             format_cost_short(cost),
             format_tokens_short(tokens)
         )));
@@ -1060,8 +1060,16 @@ fn spawn_pricing_auto_refresh(handle: tauri::AppHandle) {
             .and_then(|t| t.elapsed().ok())
             .map_or(true, |age| age > DAY);
         if stale && PricingMap::refresh_online(&state.cache_dir).is_ok() {
-            if let Ok(mut pricing) = state.pricing.lock() {
-                *pricing = PricingMap::load(Some(state.cache_dir.clone()));
+            if let Ok(_scan_guard) = state.scan_lock.lock() {
+                if let Ok(mut pricing) = state.pricing.lock() {
+                    *pricing = PricingMap::load(Some(state.cache_dir.clone()));
+                    if let Ok(conn) = state.conn.lock() {
+                        let _ = conn.execute("DELETE FROM scanned_files WHERE path IN (SELECT file_path FROM entries WHERE calculated_cost = 0 AND total_tokens > 0)", []);
+                    }
+                    if db::scan_all(&state.conn, &pricing, |_, _| {}).is_ok() {
+                        let _ = handle.emit("data-updated", ());
+                    }
+                }
             }
         }
         // Re-check every 6 hours; the mtime gate makes this refresh at
@@ -1402,10 +1410,10 @@ mod tests {
              );
              CREATE TABLE usage_archive (
                date_local TEXT NOT NULL,
-               cost_auto REAL NOT NULL,
+               cost_calculate REAL NOT NULL,
                total_tokens INTEGER NOT NULL
              );
-             INSERT INTO entries VALUES ('2026-08-23', NULL, 1.25, 1000);
+             INSERT INTO entries VALUES ('2026-08-23', 999.0, 1.25, 1000);
              INSERT INTO usage_archive VALUES ('2026-08-23', 2.75, 2000);
              INSERT INTO usage_archive VALUES ('2026-08-22', 99.0, 99000);",
         )

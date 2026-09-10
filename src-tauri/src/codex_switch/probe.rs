@@ -38,6 +38,9 @@ pub struct Quota {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Window {
+    /// The server-reported duration; absence is unknown, never assumed weekly.
+    #[serde(default)]
+    pub window_seconds: Option<i64>,
     pub remaining_percent: f64,
     pub reset_at: Option<i64>,
 }
@@ -139,6 +142,7 @@ fn window(value: &Value) -> Result<Window, String> {
         .filter(|n| n.is_finite() && *n >= 0.0)
         .ok_or("Quota percentage unavailable; probe skipped")?;
     Ok(Window {
+        window_seconds: value["limit_window_seconds"].as_i64().filter(|seconds| *seconds > 0),
         remaining_percent: (100.0 - used).clamp(0.0, 100.0),
         reset_at: value["reset_at"].as_i64().filter(|t| *t > 0),
     })
@@ -394,16 +398,34 @@ mod tests {
     fn quota(primary: f64, secondary: f64, reset: i64) -> Quota {
         Quota {
             primary: Window {
+                window_seconds: Some(FIVE_HOURS),
                 remaining_percent: primary,
                 reset_at: Some(reset),
             },
             secondary: Some(Window {
+                window_seconds: Some(604_800),
                 remaining_percent: secondary,
                 reset_at: Some(reset + 600_000),
             }),
             allowed: true,
         }
     }
+    #[test]
+    fn official_quota_uses_reported_percent_and_duration_not_api_cost() {
+        let response = json!({"rate_limit":{"allowed":true,
+            "primary_window":{"used_percent":12.5,"limit_window_seconds":18000,"reset_at":3600},
+            "secondary_window":{"used_percent":30,"limit_window_seconds":86400,"reset_at":86400}}});
+        let q = parse_quota(&response).unwrap();
+        assert_eq!(q.primary.remaining_percent, 87.5);
+        assert_eq!(q.secondary.as_ref().unwrap().window_seconds, Some(86400));
+        assert_eq!(q.secondary.as_ref().unwrap().remaining_percent, 70.0);
+        let mut missing = response;
+        missing["rate_limit"]["primary_window"]["used_percent"] = Value::Null;
+        assert!(parse_quota(&missing).is_err());
+        let legacy: Window = serde_json::from_value(json!({"remainingPercent":50,"resetAt":3600})).unwrap();
+        assert_eq!(legacy.window_seconds, None);
+    }
+
     #[test]
     fn zero_in_either_window_skips_even_with_allowed_true() {
         assert!(exhausted(&quota(0.0, 50.0, 1000)));

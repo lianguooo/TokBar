@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import {
+  Zap,
   AlertTriangle,
   ChevronRight,
   LoaderCircle,
@@ -51,6 +52,15 @@ function formatSessionId(sessionId: string): string {
     /^(rollout-\d{4}-\d{2}-\d{2}T)(\d{2})-(\d{2})-(\d{2})/,
     "$1$2:$3:$4",
   );
+}
+
+function SessionModel({ model }: { model: string }) {
+  const fast = /-fast(?=·|$)/.test(model);
+  return <span className="inline-flex items-center gap-1">{shortModelName(model.replace(/-fast(?=·|$)/, ""))}{fast && <Zap role="img" aria-label="Fast" className="h-3.5 w-3.5 shrink-0 fill-yellow-400 text-yellow-500" />}</span>;
+}
+
+function cachePercent(read: number | undefined, total: number) {
+  return read === undefined || total <= 0 ? "—" : `${Math.min(100, read / total * 100).toFixed(1)}%`;
 }
 
 export function SessionsPage({
@@ -223,6 +233,7 @@ export function SessionsPage({
               <TableHead>{t("th.lastActivity")}</TableHead>
               <TableHead className="text-right">{t("th.requests")}</TableHead>
               <TableHead className="text-right">{t("th.tokens")}</TableHead>
+              <TableHead className="text-right">{t("th.cachePercent")}</TableHead>
               <TableHead className="text-right">{t("th.cost")}</TableHead>
               {flags.sessionDeleteEnabled && <TableHead className="w-10" />}
             </TableRow>
@@ -297,7 +308,7 @@ function SessionRowGroup({
   onCancelDelete: () => void;
 }) {
   const { t } = useI18n();
-  const columns = showDeleteColumn ? 9 : 8;
+  const columns = showDeleteColumn ? 10 : 9;
   return (
     <>
       <TableRow
@@ -343,7 +354,7 @@ function SessionRowGroup({
               .filter(Boolean)
               .map((m) => (
                 <Badge key={m} variant="outline">
-                  {shortModelName(m)}
+                  <SessionModel model={m} />
                 </Badge>
               ))}
           </div>
@@ -357,6 +368,7 @@ function SessionRowGroup({
         <TableCell className="text-right tabular-nums">
           {formatTokens(s.totalTokens)}
         </TableCell>
+        <TableCell className="text-right tabular-nums" title={t("sessions.cachePercentHint")}>{cachePercent(s.cacheReadTokens, s.totalTokens)}</TableCell>
         <TableCell className="text-right font-medium tabular-nums">
           {formatCost(s.cost)}
         </TableCell>
@@ -415,6 +427,8 @@ function SessionRowGroup({
                     <th className="px-3 py-2 text-right font-medium uppercase tracking-wide">
                       {t("th.requests")}
                     </th>
+                    <th className="px-3 py-2 text-right font-medium">{t("th.tokens")}</th>
+                    <th className="px-3 py-2 text-right font-medium">{t("th.cachePercent")}</th>
                     <th className="px-3 py-2 text-right font-medium uppercase tracking-wide">
                       {t("th.cost")}
                     </th>
@@ -424,7 +438,7 @@ function SessionRowGroup({
                   {detail.map((m) => (
                     <tr key={m.model} className="border-t border-border/50">
                       <td className="px-10 py-2 font-medium">
-                        {shortModelName(m.model)}
+                        <SessionModel model={m.model} />
                       </td>
                       <td className="px-3 py-2 text-right tabular-nums">
                         {formatTokens(m.inputTokens)}
@@ -441,6 +455,8 @@ function SessionRowGroup({
                       <td className="px-3 py-2 text-right tabular-nums">
                         {formatNumber(m.requests)}
                       </td>
+                      <td className="px-3 py-2 text-right tabular-nums">{formatTokens(m.totalTokens)}</td>
+                      <td className="px-3 py-2 text-right tabular-nums" title={t("sessions.cachePercentHint")}>{cachePercent(m.cacheReadTokens, m.totalTokens)}</td>
                       <td className="px-3 py-2 text-right font-medium tabular-nums">
                         {formatCost(m.cost)}
                       </td>
