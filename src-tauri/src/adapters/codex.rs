@@ -70,6 +70,79 @@ struct RawTokenUsage {
     total_tokens: u64,
 }
 
+/// A cumulative snapshot identifies progress; `last_token_usage`, when
+/// present, is the authoritative size of that request. A resumed rollout
+/// can start with historical totals or temporarily restore a smaller total.
+#[derive(Default)]
+struct UsageTracker {
+    totals: Option<RawTokenUsage>,
+    // Requests already billed while cumulative snapshots were unavailable.
+    // Account for them when the next snapshot arrives, including an echo of
+    // the last request rather than a new model call.
+    pending: RawTokenUsage,
+}
+
+impl UsageTracker {
+    fn observe(
+        &mut self,
+        totals: Option<RawTokenUsage>,
+        last: Option<RawTokenUsage>,
+    ) -> Option<RawTokenUsage> {
+        let Some(total) = totals else {
+            let usage = last?;
+            self.pending = add_usage(self.pending, usage);
+            return Some(usage);
+        };
+        // A zero snapshot is restoration metadata, not a new request or a
+        // reliable reset baseline. It may even carry the previous last usage.
+        if total.input_tokens == 0 && total.output_tokens == 0 {
+            return None;
+        }
+
+        let previous = self
+            .totals
+            .map(|previous| add_usage(previous, self.pending))
+            .or_else(|| {
+                (self.pending.input_tokens != 0 || self.pending.output_tokens != 0)
+                    .then_some(self.pending)
+            });
+        self.totals = Some(total);
+        self.pending = RawTokenUsage::default();
+
+        // Terminal/rate-limit events can repeat a snapshot at a new timestamp.
+        // Cache/reasoning metadata alone is not another billable model call;
+        // reasoning tokens are already included in output_tokens.
+        if previous.is_some_and(|previous| {
+            total.input_tokens == previous.input_tokens
+                && total.output_tokens == previous.output_tokens
+        }) {
+            return None;
+        }
+        if let Some(usage) = last {
+            return Some(usage);
+        }
+
+        // Legacy logs contain only cumulative usage. Preserve their initial
+        // usage and subsequent deltas, including genuine counter resets.
+        Some(subtract_usage(&total, previous.as_ref()))
+    }
+}
+
+fn add_usage(a: RawTokenUsage, b: RawTokenUsage) -> RawTokenUsage {
+    RawTokenUsage {
+        input_tokens: a.input_tokens.saturating_add(b.input_tokens),
+        cached_input_tokens: a.cached_input_tokens.saturating_add(b.cached_input_tokens),
+        cache_write_input_tokens: a
+            .cache_write_input_tokens
+            .saturating_add(b.cache_write_input_tokens),
+        output_tokens: a.output_tokens.saturating_add(b.output_tokens),
+        reasoning_output_tokens: a
+            .reasoning_output_tokens
+            .saturating_add(b.reasoning_output_tokens),
+        total_tokens: a.total_tokens.saturating_add(b.total_tokens),
+    }
+}
+
 /// 发现所有 Codex home 目录：
 /// 1. $CODEX_HOME 环境变量（逗号分隔，兼容 ccusage）
 /// 2. 默认 ~/.codex 加上同级的 `.codex{-_.}*` 克隆目录（多账号场景）
@@ -219,9 +292,9 @@ fn parse_content(content: &str, session_id: &str) -> Vec<UsageRecord> {
         .and_then(|source| source.get("subagent"))
         .is_some_and(|subagent| subagent.get("thread_spawn").is_some());
     let is_subagent_rollout = is_spawned_thread
-        || session_meta.as_ref().is_some_and(|meta| {
-            meta.thread_source.as_deref() == Some("subagent")
-        });
+        || session_meta
+            .as_ref()
+            .is_some_and(|meta| meta.thread_source.as_deref() == Some("subagent"));
     let has_communication_boundary = is_subagent_rollout
         && content
             .lines()
@@ -231,15 +304,15 @@ fn parse_content(content: &str, session_id: &str) -> Vec<UsageRecord> {
     // current model from turn_context lines (ccusage parser behavior).
     let mut current_model: Option<String> = None;
     let mut current_effort: Option<String> = None;
-    let mut previous_totals: Option<RawTokenUsage> = None;
+    let mut usage_tracker = UsageTracker::default();
     // A new thread_spawn file can be scanned while inherited history is still
     // being written, before its first communication boundary. Never bill that
     // partial snapshot. Older standalone subagents (e.g. guardian) without a
     // thread_spawn source and explicit v1 spawned agents retain their existing
     // last/cumulative usage behavior (v1 has no communication marker).
-    let uses_communication_protocol = session_meta.as_ref().is_some_and(|meta| {
-        meta.multi_agent_version.as_deref() != Some("v1")
-    });
+    let uses_communication_protocol = session_meta
+        .as_ref()
+        .is_some_and(|meta| meta.multi_agent_version.as_deref() != Some("v1"));
     let waits_for_boundary =
         (is_spawned_thread && uses_communication_protocol) || has_communication_boundary;
     let mut usage_started = !waits_for_boundary;
@@ -253,9 +326,7 @@ fn parse_content(content: &str, session_id: &str) -> Vec<UsageRecord> {
         };
 
         // 新版子代理从通信边界后开始计量，边界前累计值仍参与后续差分。
-        if waits_for_boundary
-            && raw.kind.as_deref() == Some("inter_agent_communication_metadata")
-        {
+        if waits_for_boundary && raw.kind.as_deref() == Some("inter_agent_communication_metadata") {
             usage_started = true;
             continue;
         }
@@ -291,29 +362,7 @@ fn parse_content(content: &str, session_id: &str) -> Vec<UsageRecord> {
         if let Some(m) = info.model.clone().filter(|m| !m.is_empty()) {
             current_model = Some(m);
         }
-        let totals = info.total_token_usage;
-        // 累计值差分可同时规避 Codex 重复写入的 last_token_usage 终态事件。
-        let usage = totals
-            .map(|t| {
-                let counters_regressed = previous_totals.as_ref().is_some_and(|previous| {
-                    t.input_tokens < previous.input_tokens
-                        || t.cached_input_tokens < previous.cached_input_tokens
-                        || t.cache_write_input_tokens < previous.cache_write_input_tokens
-                        || t.output_tokens < previous.output_tokens
-                        || t.reasoning_output_tokens < previous.reasoning_output_tokens
-                        || t.total_tokens < previous.total_tokens
-                });
-                if counters_regressed {
-                    // 恢复或日志轮转造成累计值回退时，回退到本次用量，避免漏计当前请求。
-                    info.last_token_usage.unwrap_or(t)
-                } else {
-                    subtract_usage(&t, previous_totals.as_ref())
-                }
-            })
-            .or(info.last_token_usage);
-        if let Some(t) = totals {
-            previous_totals = Some(t);
-        }
+        let usage = usage_tracker.observe(info.total_token_usage, info.last_token_usage);
         if !usage_started {
             continue;
         }
@@ -334,7 +383,9 @@ fn parse_content(content: &str, session_id: &str) -> Vec<UsageRecord> {
         // billing buckets, clamping malformed counters to the input total.
         // https://developers.openai.com/api/docs/guides/prompt-caching
         let cached = usage.cached_input_tokens.min(usage.input_tokens);
-        let written = usage.cache_write_input_tokens.min(usage.input_tokens - cached);
+        let written = usage
+            .cache_write_input_tokens
+            .min(usage.input_tokens - cached);
         let fresh_input = usage.input_tokens - cached - written;
         // Content-based dedup key: identical events in different session
         // files (e.g. resumed sessions) count once.
@@ -397,9 +448,7 @@ fn extract_meta(content: &str) -> (String, String) {
                 }
             }
         }
-        if title.is_empty()
-            && v.pointer("/payload/role").and_then(|r| r.as_str()) == Some("user")
-        {
+        if title.is_empty() && v.pointer("/payload/role").and_then(|r| r.as_str()) == Some("user") {
             if let Some(blocks) = v.pointer("/payload/content").and_then(|c| c.as_array()) {
                 let text = blocks
                     .iter()
@@ -420,23 +469,21 @@ fn extract_meta(content: &str) -> (String, String) {
     (project, title)
 }
 
-/// Per-turn usage as the delta between cumulative totals (ccusage
-/// subtract_codex_raw_usage).
+/// Legacy cumulative-only usage. Reset each counter independently so a
+/// cache/output counter reset cannot bill the whole historical input again.
 fn subtract_usage(total: &RawTokenUsage, previous: Option<&RawTokenUsage>) -> RawTokenUsage {
     let Some(prev) = previous else { return *total };
+    let delta = |current: u64, previous: u64| current.checked_sub(previous).unwrap_or(current);
     RawTokenUsage {
-        input_tokens: total.input_tokens.saturating_sub(prev.input_tokens),
-        cached_input_tokens: total
-            .cached_input_tokens
-            .saturating_sub(prev.cached_input_tokens),
-        cache_write_input_tokens: total
-            .cache_write_input_tokens
-            .saturating_sub(prev.cache_write_input_tokens),
-        output_tokens: total.output_tokens.saturating_sub(prev.output_tokens),
-        reasoning_output_tokens: total
-            .reasoning_output_tokens
-            .saturating_sub(prev.reasoning_output_tokens),
-        total_tokens: total.total_tokens.saturating_sub(prev.total_tokens),
+        input_tokens: delta(total.input_tokens, prev.input_tokens),
+        cached_input_tokens: delta(total.cached_input_tokens, prev.cached_input_tokens),
+        cache_write_input_tokens: delta(
+            total.cache_write_input_tokens,
+            prev.cache_write_input_tokens,
+        ),
+        output_tokens: delta(total.output_tokens, prev.output_tokens),
+        reasoning_output_tokens: delta(total.reasoning_output_tokens, prev.reasoning_output_tokens),
+        total_tokens: delta(total.total_tokens, prev.total_tokens),
     }
 }
 
@@ -451,6 +498,259 @@ mod tests {
             "payload": {"type": "token_count", "info": info}
         })
         .to_string()
+    }
+
+    fn resume_usage(input: u64, output: u64) -> serde_json::Value {
+        serde_json::json!({"input_tokens": input, "output_tokens": output,
+            "total_tokens": input + output})
+    }
+
+    fn resume_event(day: u32, second: u32, info: serde_json::Value) -> String {
+        serde_json::json!({
+            "timestamp": format!("2026-10-{day:02}T09:00:{second:02}Z"),
+            "type": "event_msg",
+            "payload": {"type": "token_count", "info": info}
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn resumed_first_snapshot_bills_only_last_usage_on_its_original_day() {
+        let last = resume_usage(1000, 100);
+        let resumed = resume_event(
+            23,
+            1,
+            serde_json::json!({
+                "total_token_usage": resume_usage(1_001_000, 100_100),
+                "last_token_usage": last
+            }),
+        );
+        for prefix in [
+            String::new(),
+            resume_event(
+                22,
+                1,
+                serde_json::json!({
+                    "last_token_usage": resume_usage(1_000_000, 100_000)
+                }),
+            ),
+        ] {
+            let content = format!("{prefix}\n{resumed}");
+            let rows = parse_content(&content, "resumed");
+            let today = parse_timestamp_ms("2026-10-23T00:00:00Z").unwrap();
+            let today_rows: Vec<_> = rows
+                .iter()
+                .filter(|row| row.timestamp_ms >= today)
+                .collect();
+            assert_eq!(today_rows.len(), 1);
+            assert_eq!(today_rows[0].total_tokens(), 1100);
+            assert_eq!(
+                today_rows[0].timestamp_ms,
+                parse_timestamp_ms("2026-10-23T09:00:01Z").unwrap()
+            );
+            if !prefix.is_empty() {
+                assert_eq!(rows[0].total_tokens(), 1_100_000);
+                assert!(rows[0].timestamp_ms < today);
+            }
+        }
+    }
+
+    #[test]
+    fn zero_restore_snapshots_never_rebill_history_or_stale_last_usage() {
+        let history = resume_usage(1_000_000, 100_000);
+        // Both modern and cumulative-only logs can have a zero restoration
+        // snapshot. A stale last request on that snapshot is not new usage.
+        for with_last in [false, true] {
+            let mut next = serde_json::json!({
+                "total_token_usage": resume_usage(1_001_000, 100_100)
+            });
+            if with_last {
+                next["last_token_usage"] = resume_usage(1000, 100);
+            }
+            let content = [
+                resume_event(22, 1, serde_json::json!({"total_token_usage": history})),
+                resume_event(
+                    23,
+                    1,
+                    serde_json::json!({
+                        "total_token_usage": resume_usage(0, 0), "last_token_usage": history
+                    }),
+                ),
+                resume_event(23, 2, next.clone()),
+                resume_event(23, 3, next),
+            ]
+            .join("\n");
+            let rows = parse_content(&content, "zero-restore");
+            assert_eq!(rows.len(), 2);
+            assert_eq!(rows[0].total_tokens(), 1_100_000);
+            assert_eq!(rows[1].total_tokens(), 1100);
+        }
+    }
+
+    #[test]
+    fn nonzero_rollback_then_restored_history_uses_each_last_request_once() {
+        let content = [
+            resume_event(
+                22,
+                1,
+                serde_json::json!({
+                    "total_token_usage": resume_usage(1_000_000, 100_000)
+                }),
+            ),
+            resume_event(
+                23,
+                1,
+                serde_json::json!({
+                    "total_token_usage": resume_usage(500, 50),
+                    "last_token_usage": resume_usage(500, 50)
+                }),
+            ),
+            resume_event(
+                23,
+                2,
+                serde_json::json!({
+                    "total_token_usage": resume_usage(1_001_500, 100_150),
+                    "last_token_usage": resume_usage(1000, 100)
+                }),
+            ),
+        ]
+        .join("\n");
+        let rows = parse_content(&content, "rollback");
+        assert_eq!(
+            rows.iter()
+                .skip(1)
+                .map(UsageRecord::total_tokens)
+                .sum::<u64>(),
+            1650
+        );
+        assert_eq!(rows.len(), 3);
+    }
+
+    #[test]
+    fn genuine_reset_keeps_requests_below_and_above_previous_totals() {
+        for input in [50, 150] {
+            let content = [
+                resume_event(
+                    22,
+                    1,
+                    serde_json::json!({
+                        "total_token_usage": resume_usage(100, 10)
+                    }),
+                ),
+                resume_event(
+                    23,
+                    1,
+                    serde_json::json!({
+                        "total_token_usage": resume_usage(0, 0)
+                    }),
+                ),
+                resume_event(
+                    23,
+                    2,
+                    serde_json::json!({
+                        "total_token_usage": resume_usage(input, 5),
+                        "last_token_usage": resume_usage(input, 5)
+                    }),
+                ),
+                resume_event(
+                    23,
+                    3,
+                    serde_json::json!({
+                        "total_token_usage": resume_usage(input * 2, 10),
+                        "last_token_usage": resume_usage(input, 5)
+                    }),
+                ),
+            ]
+            .join("\n");
+            let rows = parse_content(&content, "real-reset");
+            assert_eq!(rows.len(), 3);
+            assert_eq!(rows[1].total_tokens(), input + 5);
+            // Identical per-request sizes are still distinct real requests.
+            assert_eq!(rows[2].total_tokens(), input + 5);
+        }
+    }
+
+    #[test]
+    fn last_only_requests_are_not_billed_again_when_totals_return() {
+        for initial_total in [None, Some(resume_usage(100, 10))] {
+            let content = [
+                resume_event(22, 1, serde_json::json!({
+                    "total_token_usage": initial_total, "last_token_usage": resume_usage(100, 10)
+                })),
+                resume_event(23, 1, serde_json::json!({"last_token_usage": resume_usage(50, 5)})),
+                resume_event(23, 2, serde_json::json!({
+                    "total_token_usage": resume_usage(150, 15), "last_token_usage": resume_usage(50, 5)
+                })),
+                resume_event(23, 3, serde_json::json!({"total_token_usage": resume_usage(180, 18)})),
+            ].join("\n");
+            let rows = parse_content(&content, "mixed-usage");
+            assert_eq!(rows.len(), 3);
+            assert_eq!(
+                rows.iter()
+                    .map(UsageRecord::total_tokens)
+                    .collect::<Vec<_>>(),
+                [110, 55, 33]
+            );
+        }
+    }
+
+    #[test]
+    fn terminal_cache_metadata_update_is_not_another_request() {
+        let content = [
+            resume_event(23, 1, serde_json::json!({
+                "total_token_usage": resume_usage(100, 10), "last_token_usage": resume_usage(100, 10)
+            })),
+            resume_event(23, 2, serde_json::json!({
+                "total_token_usage": {"input_tokens": 100, "output_tokens": 10, "cached_input_tokens": 80},
+                "last_token_usage": {"input_tokens": 100, "output_tokens": 10, "cached_input_tokens": 80}
+            })),
+            resume_event(23, 3, serde_json::json!({
+                "total_token_usage": {"input_tokens": 150, "output_tokens": 15, "cached_input_tokens": 100}
+            })),
+        ].join("\n");
+        let rows = parse_content(&content, "metadata-only");
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[1].total_tokens(), 55);
+        assert_eq!(rows[1].cache_read_tokens, 20);
+    }
+
+    #[test]
+    fn cumulative_only_reset_preserves_new_usage_without_rebilling_other_counters() {
+        let content = [
+            resume_event(
+                22,
+                1,
+                serde_json::json!({"total_token_usage": {
+                    "input_tokens": 1000, "output_tokens": 100, "cache_write_input_tokens": 800
+                }}),
+            ),
+            resume_event(
+                23,
+                1,
+                serde_json::json!({"total_token_usage": {
+                    "input_tokens": 1100, "output_tokens": 110, "cache_write_input_tokens": 20
+                }}),
+            ),
+            resume_event(
+                23,
+                2,
+                serde_json::json!({"total_token_usage": resume_usage(50, 5)}),
+            ),
+            resume_event(
+                23,
+                3,
+                serde_json::json!({"total_token_usage": resume_usage(80, 8)}),
+            ),
+        ]
+        .join("\n");
+        let rows = parse_content(&content, "legacy-reset");
+        assert_eq!(
+            rows.iter()
+                .map(UsageRecord::total_tokens)
+                .collect::<Vec<_>>(),
+            [1100, 110, 55, 33]
+        );
+        assert_eq!(rows[1].cache_creation_5m, 20);
     }
 
     #[test]
@@ -727,7 +1027,8 @@ mod tests {
     /// 无 cwd / 无用户消息时回退到 "Codex CLI" 且标题为空。
     #[test]
     fn extract_meta_falls_back_without_cwd_or_user() {
-        let (project, title) = extract_meta(r#"{"type":"session_meta","payload":{"thread_source":"user"}}"#);
+        let (project, title) =
+            extract_meta(r#"{"type":"session_meta","payload":{"thread_source":"user"}}"#);
         assert_eq!(project, "Codex CLI");
         assert_eq!(title, "");
     }

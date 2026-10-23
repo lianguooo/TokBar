@@ -13,7 +13,7 @@ use crate::pricing::{ModelPricing, PricingMap};
 use crate::types::UsageRecord;
 
 /// Bump when parsing/pricing semantics change so cached entries rebuild.
-const SCHEMA_VERSION: i64 = 10;
+const SCHEMA_VERSION: i64 = 11;
 
 pub fn open(db_path: &Path) -> Result<Connection, String> {
     if let Some(parent) = db_path.parent() {
@@ -149,7 +149,11 @@ pub fn open(db_path: &Path) -> Result<Connection, String> {
     if version != SCHEMA_VERSION {
         // v8 adds cache-write accounting; v9 excludes incomplete spawned-thread
         // history. Rebuild Codex only; archives have no source to reconstruct.
-        let reset = if version == 9 {
+        let reset = if version == 10 {
+            // v11 fixes resumed Codex cumulative baselines. Reparse surviving
+            // sources, retaining facts whose source is no longer available.
+            "DELETE FROM scanned_files WHERE agent = 'codex';"
+        } else if version == 9 {
             // Reprice available logs without deleting facts whose source has disappeared.
             "DELETE FROM scanned_files;"
         } else if matches!(version, 7 | 8) {
@@ -662,7 +666,7 @@ mod tests {
 
     #[test]
     fn cache_write_upgrade_rebuilds_only_codex_and_preserves_archives() {
-        for version in [7, 8] {
+        for version in [7, 8, 10] {
             assert_codex_upgrade_preserves_other_data(version);
         }
     }
@@ -713,7 +717,12 @@ mod tests {
                     |r| r.get(0),
                 )
                 .unwrap();
-            assert_eq!(agents, "claude-code");
+            if version == 10 && table == "entries" {
+                assert!(agents.split(',').any(|agent| agent == "codex"));
+                assert!(agents.split(',').any(|agent| agent == "claude-code"));
+            } else {
+                assert_eq!(agents, "claude-code");
+            }
         }
         for table in [
             "usage_archive",
@@ -734,7 +743,7 @@ mod tests {
         assert_eq!(
             conn.query_row("SELECT COUNT(*) FROM entries", [], |r| r.get::<_, i64>(0))
                 .unwrap(),
-            1
+            if version == 10 { 2 } else { 1 }
         );
         drop(conn);
         std::fs::remove_file(path).unwrap();
