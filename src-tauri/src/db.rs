@@ -13,13 +13,28 @@ use crate::pricing::{ModelPricing, PricingMap};
 use crate::types::UsageRecord;
 
 /// Bump when parsing/pricing semantics change so cached entries rebuild.
-const SCHEMA_VERSION: i64 = 11;
+const SCHEMA_VERSION: i64 = 13;
+
+// v12 起独立统计 Antigravity。旧 Codex 转发有显式路由，也有只保留
+// Gemini 型号的历史日志。无前缀时只排除切换日及以前的已知转发别名。
+// 只限定统计范围，原始事实、归档及清理边界保持完整。
+pub(crate) const COUNTED_USAGE: &str = "NOT (agent = 'codex' AND
+    (model LIKE 'antigravity/%' OR
+     (model = 'gemini-3.8-flash-high' AND date_local <= '2026-12-16')))";
 
 pub fn open(db_path: &Path) -> Result<Connection, String> {
     if let Some(parent) = db_path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
     let conn = Connection::open(db_path).map_err(|e| e.to_string())?;
+    let version: i64 = conn
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .map_err(|e| e.to_string())?;
+    if version > SCHEMA_VERSION {
+        return Err(format!(
+            "Unsupported newer TokBar database version {version}"
+        ));
+    }
     conn.execute_batch(
         "PRAGMA journal_mode = WAL;
          PRAGMA synchronous = NORMAL;
@@ -54,7 +69,7 @@ pub fn open(db_path: &Path) -> Result<Connection, String> {
          CREATE INDEX IF NOT EXISTS idx_entries_date ON entries(date_local);
          CREATE INDEX IF NOT EXISTS idx_entries_file ON entries(file_path);
          CREATE INDEX IF NOT EXISTS idx_entries_session ON entries(agent, session_id);
-         -- Codex service-tier timeline: Codex logs carry no historical tier,
+         -- Codex service-tier timeline: older Codex logs omit the tier,
          -- so we sample config.toml at scan time and price each record by the
          -- tier active at its own timestamp. Kept across schema-version rebuilds
          -- (the version reset below only clears entries/scanned_files) so past
@@ -143,13 +158,12 @@ pub fn open(db_path: &Path) -> Result<Connection, String> {
         .map_err(|e| e.to_string())?;
     }
 
-    let version: i64 = conn
-        .query_row("PRAGMA user_version", [], |row| row.get(0))
-        .unwrap_or(0);
     if version != SCHEMA_VERSION {
         // v8 adds cache-write accounting; v9 excludes incomplete spawned-thread
         // history. Rebuild Codex only; archives have no source to reconstruct.
-        let reset = if version == 10 {
+        let reset = if version >= 11 {
+            ""
+        } else if version == 10 {
             // v11 fixes resumed Codex cumulative baselines. Reparse surviving
             // sources, retaining facts whose source is no longer available.
             "DELETE FROM scanned_files WHERE agent = 'codex';"
@@ -161,8 +175,28 @@ pub fn open(db_path: &Path) -> Result<Connection, String> {
         } else {
             "DELETE FROM entries; DELETE FROM scanned_files;"
         };
+        // v12 修复 Gemini 缓存与汇总重复计数。只使扫描缓存失效，
+        // 缺失源文件的明细与归档不删除、不重算。
+        let gemini_reset = if version < 12 {
+            "DELETE FROM scanned_files WHERE agent = 'gemini';"
+        } else {
+            ""
+        };
+        // v13 记录日志明确指定的档位。NULL 为未提供，default 为标准，
+        // priority 为快速，ultrafast 为极速。重扫现存 Codex 文件，不删归档。
+        let has_tier: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('entries') WHERE name = 'service_tier')",
+            [], |row| row.get(0)
+        ).map_err(|e| e.to_string())?;
+        let add_tier = if has_tier {
+            ""
+        } else {
+            "ALTER TABLE entries ADD COLUMN service_tier TEXT;"
+        };
         conn.execute_batch(&format!(
-            "BEGIN; {reset} PRAGMA user_version = {SCHEMA_VERSION}; COMMIT;"
+            "BEGIN; {reset} {gemini_reset} {add_tier}
+             DELETE FROM scanned_files WHERE agent = 'codex';
+             PRAGMA user_version = {SCHEMA_VERSION}; COMMIT;"
         ))
         .map_err(|e| e.to_string())?;
     }
@@ -201,12 +235,48 @@ struct FileMeta {
     size: i64,
 }
 
+fn scan_fingerprint(agent: &str, path: &Path, meta: &std::fs::Metadata) -> (i64, i64) {
+    let modified = |m: &std::fs::Metadata| {
+        m.modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0)
+    };
+    let mut stamp = modified(meta);
+    let mut size = meta.len() as i64;
+    // A live SQLite writer may only touch the WAL between checkpoints.
+    if agent == adapters::antigravity::AGENT {
+        if let Ok(wal) = std::fs::metadata(path.with_extension("db-wal")) {
+            stamp = stamp.max(modified(&wal));
+            size += wal.len() as i64;
+        }
+    }
+    (stamp, size)
+}
+
 /// Codex service-tier observations over time, ascending by timestamp.
 /// Pricing looks up the tier active when each request happened rather than
 /// applying the current config retroactively to all history.
 struct TierAxis(Vec<(i64, bool)>);
 
 impl TierAxis {
+    // 显式标准档也要覆盖全局 Fast。仅日志缺档时查询历史配置。
+    fn price_model(&self, agent: &str, model: &str, tier: Option<&str>, ts: i64) -> String {
+        if agent != adapters::codex::AGENT
+            || model.ends_with("-fast")
+            || model.ends_with("-ultrafast")
+        {
+            return model.to_owned();
+        }
+        match tier {
+            Some("ultrafast") => format!("{model}-ultrafast"),
+            Some("priority") => format!("{model}-fast"),
+            None if self.fast_at(ts) => format!("{model}-fast"),
+            _ => model.to_owned(),
+        }
+    }
+
     /// Fast tier active at `ts`: the latest observation at or before `ts`.
     /// Requests predating the first observation (usage that existed before
     /// this machine ever recorded a tier) are treated as default/standard,
@@ -294,10 +364,9 @@ const WRITE_CHUNK: usize = 32;
 pub fn scan_all(
     conn: &Mutex<Connection>,
     pricing: &PricingMap,
-    mut on_progress: impl FnMut(usize, usize),
+    on_progress: impl FnMut(usize, usize),
 ) -> Result<ScanStats, String> {
     let started = std::time::Instant::now();
-    let mut stats = ScanStats::default();
 
     // Phase A (lock-free): walk every agent's directories and stat files.
     let mut current: Vec<FileMeta> = Vec::new();
@@ -306,23 +375,31 @@ pub fn scan_all(
             let Ok(meta) = std::fs::metadata(&file) else {
                 continue;
             };
-            let mtime_ms = meta
-                .modified()
-                .ok()
-                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                .map(|d| d.as_millis() as i64)
-                .unwrap_or(0);
+            let (mtime_ms, size) = scan_fingerprint(a.agent, &file, &meta);
             current.push(FileMeta {
                 agent: a.agent,
                 path: file.to_string_lossy().to_string(),
                 file,
                 mtime_ms,
-                size: meta.len() as i64,
+                size,
             });
         }
     }
-    stats.files_total = current.len();
+    let mut stats = scan_files(conn, pricing, &current, on_progress)?;
+    stats.duration_ms = started.elapsed().as_millis();
+    Ok(stats)
+}
 
+fn scan_files(
+    conn: &Mutex<Connection>,
+    pricing: &PricingMap,
+    current: &[FileMeta],
+    mut on_progress: impl FnMut(usize, usize),
+) -> Result<ScanStats, String> {
+    let mut stats = ScanStats {
+        files_total: current.len(),
+        ..ScanStats::default()
+    };
     // Phase B (short lock): load the cached scan state in one query
     // (instead of one SELECT per file), diff, drop deleted files, and
     // sample the current Codex service tier onto its timeline.
@@ -350,7 +427,7 @@ pub fn scan_all(
                 .map_err(|e| e.to_string())?;
             rows.filter_map(Result::ok).collect()
         };
-        let (changed, deleted) = diff_files(&current, &known);
+        let (changed, deleted) = diff_files(current, &known);
         if !deleted.is_empty() {
             let tx = guard.transaction().map_err(|e| e.to_string())?;
             for gone in &deleted {
@@ -377,24 +454,37 @@ pub fn scan_all(
         let mut batch: Vec<(&FileMeta, Vec<(UsageRecord, f64)>)> = Vec::with_capacity(chunk.len());
         for &idx in chunk {
             let fm = &current[idx];
-            let records = adapters::by_agent(fm.agent)
-                .map(|a| (a.parse_file)(&fm.file))
-                .unwrap_or_default();
+            let parsed = match fm.agent {
+                adapters::antigravity::AGENT => {
+                    adapters::antigravity::try_parse_file(&fm.file).map_err(|e| e.to_string())
+                }
+                adapters::codex::AGENT => {
+                    adapters::codex::try_parse_file(&fm.file).map_err(|e| e.to_string())
+                }
+                _ => Ok((adapters::by_agent(fm.agent)
+                    .expect("registered adapter")
+                    .parse_file)(&fm.file)),
+            };
+            let records = match parsed {
+                Ok(records) => records,
+                Err(error) => {
+                    eprintln!("{} read failed, retrying on next scan: {error}", fm.agent);
+                    done += 1;
+                    on_progress(done, total_changed);
+                    continue;
+                }
+            };
             let archived_through = tombstones.get(&source_key(fm.agent, &fm.path)).copied();
             let priced = records
                 .into_iter()
                 .filter(|rec| archived_through.is_none_or(|through| rec.timestamp_ms > through))
                 .map(|rec| {
-                    // Codex has no per-event tier; price by the tier active at
-                    // the request's timestamp. The "-fast" suffix routes
-                    // `PricingMap::resolve` to the fast-scaled rates.
-                    let price_model = if fm.agent == adapters::codex::AGENT
-                        && tier_axis.fast_at(rec.timestamp_ms)
-                    {
-                        format!("{}-fast", rec.model)
-                    } else {
-                        rec.model.clone()
-                    };
+                    let price_model = tier_axis.price_model(
+                        &rec.agent,
+                        &rec.model,
+                        rec.service_tier,
+                        rec.timestamp_ms,
+                    );
                     let cost = match price_cache.get(&price_model) {
                         Some(p) => p.as_ref().map_or(0.0, |p| calculate_cost_with(&rec, p)),
                         None => {
@@ -438,7 +528,6 @@ pub fn scan_all(
         pricing,
         &tier_axis,
     )?;
-    stats.duration_ms = started.elapsed().as_millis();
     Ok(stats)
 }
 
@@ -447,26 +536,27 @@ fn unpriced_models(
     pricing: &PricingMap,
     tier_axis: &TierAxis,
 ) -> Result<Vec<String>, String> {
-    let mut stmt = conn.prepare("SELECT DISTINCT model, agent, timestamp_ms FROM entries WHERE calculated_cost = 0 AND total_tokens > 0")
-            .map_err(|e| e.to_string())?;
+    let mut stmt = conn
+        .prepare(&format!(
+            "SELECT DISTINCT model, agent, timestamp_ms, service_tier FROM entries
+         WHERE calculated_cost = 0 AND total_tokens > 0 AND {COUNTED_USAGE}"
+        ))
+        .map_err(|e| e.to_string())?;
     let rows = stmt
         .query_map([], |r| {
             Ok((
                 r.get::<_, String>(0)?,
                 r.get::<_, String>(1)?,
                 r.get::<_, i64>(2)?,
+                r.get::<_, Option<String>>(3)?,
             ))
         })
         .map_err(|e| e.to_string())?;
     let mut missing = HashSet::new();
     let mut checked = HashSet::new();
     for row in rows {
-        let (model, agent, ts) = row.map_err(|e| e.to_string())?;
-        let model = if agent == adapters::codex::AGENT && tier_axis.fast_at(ts) {
-            format!("{model}-fast")
-        } else {
-            model
-        };
+        let (model, agent, ts, tier) = row.map_err(|e| e.to_string())?;
+        let model = tier_axis.price_model(&agent, &model, tier.as_deref(), ts);
         if checked.insert(model.clone()) && pricing.resolve(&model).is_none() {
             missing.insert(model);
         }
@@ -492,11 +582,12 @@ fn insert_record(
             "INSERT INTO entries (
                dedup_key, file_path, agent, project, session_id, timestamp_ms, date_local,
                model, reasoning_effort, title, input_tokens, output_tokens, cache_creation_5m, cache_creation_1h,
-               cache_read_tokens, total_tokens, cost_usd, calculated_cost
-             ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18)
+               cache_read_tokens, total_tokens, cost_usd, calculated_cost, service_tier
+             ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19)
              ON CONFLICT(dedup_key) DO UPDATE SET
                file_path = excluded.file_path,
                reasoning_effort = excluded.reasoning_effort,
+               service_tier = excluded.service_tier,
                title = excluded.title,
                input_tokens = excluded.input_tokens,
                output_tokens = excluded.output_tokens,
@@ -525,7 +616,8 @@ fn insert_record(
                 rec.cache_read_tokens as i64,
                 rec.total_tokens() as i64,
                 rec.cost_usd,
-                calculated
+                calculated,
+                rec.service_tier
             ],
         )
         .map_err(|e| e.to_string())?;
@@ -581,6 +673,7 @@ mod tests {
             timestamp_ms: 10,
             model: "gpt-99-unreleased".into(),
             reasoning_effort: String::new(),
+            service_tier: None,
             input_tokens: 100,
             output_tokens: 10,
             cache_creation_5m: 0,
@@ -665,8 +758,84 @@ mod tests {
     }
 
     #[test]
-    fn cache_write_upgrade_rebuilds_only_codex_and_preserves_archives() {
-        for version in [7, 8, 10] {
+    fn codex_thread_tiers_survive_rescans_and_a_failed_source_read() {
+        let path = std::env::temp_dir().join(format!("tokbar-tiers-{}.jsonl", std::process::id()));
+        let content = r#"{"type":"session_meta","payload":{"id":"root"}}
+{"type":"event_msg","payload":{"type":"thread_settings_applied","thread_id":"root","thread_settings":{"service_tier":"default"}}}
+{"type":"turn_context","payload":{"model":"gpt-6.2-astra","effort":"low"}}
+{"timestamp":"2026-12-13T12:00:00Z","type":"token_usage_record","payload":{"thread_id":"root","response_id":"1","usage":{"input_tokens":1000}}}
+{"timestamp":"2026-12-13T12:00:01Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":1000},"last_token_usage":{"input_tokens":1000}}}}
+{"type":"turn_context","payload":{"model":"gpt-6.2-astra","effort":"high"}}
+{"timestamp":"2026-12-14T12:00:00Z","type":"token_usage_record","payload":{"thread_id":"root","response_id":"2","usage":{"input_tokens":1000}}}
+{"type":"turn_context","payload":{"model":"gpt-6.2-astra","effort":"xhigh","service_tier":"fast"}}
+{"timestamp":"2026-12-14T12:00:01Z","type":"token_usage_record","payload":{"thread_id":"root","response_id":"3","usage":{"input_tokens":1000}}}
+{"type":"turn_context","payload":{"model":"gpt-6.2-astra","effort":"xhigh","service_tier":"ultrafast"}}
+{"timestamp":"2026-12-14T12:00:02Z","type":"token_usage_record","payload":{"thread_id":"root","response_id":"4","usage":{"input_tokens":1000}}}"#;
+        std::fs::write(&path, content).unwrap();
+        let conn = Mutex::new(open(Path::new(":memory:")).unwrap());
+        conn.lock()
+            .unwrap()
+            .execute("INSERT INTO codex_tier_history VALUES(1,1)", [])
+            .unwrap();
+        let pricing = PricingMap::load(None);
+        let scan = |mtime_ms| {
+            scan_files(
+                &conn,
+                &pricing,
+                &[FileMeta {
+                    file: path.clone(),
+                    path: path.to_string_lossy().to_string(),
+                    agent: "codex",
+                    mtime_ms,
+                    size: 1,
+                }],
+                |_, _| {},
+            )
+            .unwrap()
+        };
+        assert_eq!(scan(1).entries_inserted, 4);
+        assert_eq!(scan(1).files_parsed, 0);
+        assert_eq!(scan(2).entries_inserted, 4);
+        std::fs::write(&path, [0xFF]).unwrap();
+        assert_eq!(scan(3).files_parsed, 0);
+        {
+            use crate::{aggregate, cost::CostMode};
+            let guard = conn.lock().unwrap();
+            let mode = CostMode::Calculate;
+            let all = aggregate::sessions(&guard, None, None, mode, 10).unwrap();
+            assert_eq!((all[0].total_tokens, all[0].requests), (4000, 4));
+            assert!((all[0].cost - 0.056).abs() < 1e-10);
+            let since = Some(
+                chrono::DateTime::parse_from_rfc3339("2026-12-14T12:00:00Z")
+                    .unwrap()
+                    .timestamp_millis(),
+            );
+            let until = since.map(|s| s + 2000);
+            let sessions = aggregate::sessions(&guard, since, until, mode, 10).unwrap();
+            let row = &sessions[0];
+            let detail =
+                aggregate::session_models(&guard, "codex", &row.session_id, since, until, mode)
+                    .unwrap();
+            assert_eq!(detail.len(), 2);
+            assert_eq!(detail[0].model, "gpt-6.2-astra-fast·xhigh");
+            assert_eq!(detail[1].model, "gpt-6.2-astra·high");
+            assert_eq!((row.requests, row.total_tokens), (2, 2000));
+            assert!((row.cost - 0.024).abs() < 1e-10);
+            assert!((row.cost - detail.iter().map(|r| r.cost).sum::<f64>()).abs() < 1e-10);
+            let detail =
+                aggregate::session_models(&guard, "codex", &row.session_id, None, None, mode)
+                    .unwrap();
+            assert_eq!(detail.len(), 4);
+            assert_eq!(detail[0].model, "gpt-6.2-astra-ultrafast·xhigh");
+        }
+        std::fs::write(&path, content).unwrap();
+        assert_eq!(scan(3).entries_inserted, 4);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn usage_upgrades_invalidate_affected_scans_and_preserve_archives() {
+        for version in [7, 8, 10, 11, 12] {
             assert_codex_upgrade_preserves_other_data(version);
         }
     }
@@ -676,7 +845,7 @@ mod tests {
             std::env::temp_dir().join(format!("tokbar-cache-upgrade-{}.db", std::process::id()));
         let mut conn = open(&path).unwrap();
         let tx = conn.transaction().unwrap();
-        for agent in ["codex", "claude-code"] {
+        for agent in ["codex", "claude-code", "gemini"] {
             let record = UsageRecord {
                 agent: agent.into(),
                 project: "test".into(),
@@ -685,6 +854,7 @@ mod tests {
                 timestamp_ms: 1,
                 model: "gpt-5.6-sol".into(),
                 reasoning_effort: String::new(),
+                service_tier: None,
                 input_tokens: 10,
                 output_tokens: 2,
                 cache_creation_5m: 0,
@@ -717,12 +887,16 @@ mod tests {
                     |r| r.get(0),
                 )
                 .unwrap();
-            if version == 10 && table == "entries" {
-                assert!(agents.split(',').any(|agent| agent == "codex"));
-                assert!(agents.split(',').any(|agent| agent == "claude-code"));
-            } else {
-                assert_eq!(agents, "claude-code");
-            }
+            let present: HashSet<_> = agents.split(',').collect();
+            assert!(present.contains("claude-code"));
+            assert_eq!(
+                present.contains("gemini"),
+                version >= 12 || table == "entries"
+            );
+            assert_eq!(
+                present.contains("codex"),
+                version >= 10 && table == "entries"
+            );
         }
         for table in [
             "usage_archive",
@@ -734,16 +908,16 @@ mod tests {
                 .unwrap();
             assert_eq!(count, 1);
         }
-        let version: i64 = conn
+        let upgraded_version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, SCHEMA_VERSION);
+        assert_eq!(upgraded_version, SCHEMA_VERSION);
         drop(conn);
         let conn = open(&path).unwrap();
         assert_eq!(
             conn.query_row("SELECT COUNT(*) FROM entries", [], |r| r.get::<_, i64>(0))
                 .unwrap(),
-            if version == 10 { 2 } else { 1 }
+            if version >= 10 { 3 } else { 2 }
         );
         drop(conn);
         std::fs::remove_file(path).unwrap();
@@ -775,6 +949,120 @@ mod tests {
     #[test]
     fn tier_axis_empty_is_not_fast() {
         assert!(!TierAxis(vec![]).fast_at(1_000));
+    }
+
+    #[test]
+    fn antigravity_wal_replay_and_read_failure_preserve_last_good_usage() {
+        let path = std::env::temp_dir().join(format!("tokbar agy-{}.db", std::process::id()));
+        let source = Connection::open(&path).unwrap();
+        source
+            .execute_batch(
+                "
+            PRAGMA journal_mode=WAL;
+            PRAGMA wal_autocheckpoint=0;
+            CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB);
+            CREATE TABLE steps (idx INTEGER PRIMARY KEY, metadata BLOB);
+            INSERT INTO steps VALUES (7, X'0A060880E2CFAA06');
+        ",
+            )
+            .unwrap();
+        // A generation with two step references, enum 42, fresh 100, output
+        // 20 (thinking 15 + text 5), write 3, read 80 and a response ID.
+        let generation = |id: u8| {
+            let mut usage = vec![
+                8, 42, 16, 100, 24, 20, 32, 3, 40, 80, 72, 15, 80, 5, 90, 1, id,
+            ];
+            let mut model = vec![34, usage.len() as u8];
+            model.append(&mut usage);
+            let name = b"gemini-3.8-flash";
+            model.extend([0x9a, 1, name.len() as u8]);
+            model.extend(name);
+            let mut data = vec![10, model.len() as u8];
+            data.append(&mut model);
+            data.extend([18, 2, 7, 8]);
+            data
+        };
+        let conn = Mutex::new(open(Path::new(":memory:")).unwrap());
+        let pricing = PricingMap::load(None);
+        let scan = || {
+            let agent = adapters::antigravity::AGENT;
+            let (mtime_ms, size) =
+                scan_fingerprint(agent, &path, &std::fs::metadata(&path).unwrap());
+            let file = FileMeta {
+                agent,
+                file: path.clone(),
+                path: path.to_string_lossy().into_owned(),
+                mtime_ms,
+                size,
+            };
+            scan_files(&conn, &pricing, &[file], |_, _| {}).unwrap()
+        };
+        let summary = || {
+            crate::aggregate::overview(
+                &conn.lock().unwrap(),
+                None,
+                None,
+                crate::cost::CostMode::Calculate,
+            )
+            .unwrap()
+            .totals
+        };
+        source
+            .execute(
+                "INSERT INTO gen_metadata VALUES(0,?1),(1,?1)",
+                [generation(b'a')],
+            )
+            .unwrap();
+        assert_eq!(scan().entries_inserted, 1);
+        let totals = summary();
+        assert_eq!(
+            (
+                totals.input_tokens,
+                totals.output_tokens,
+                totals.cache_creation_tokens,
+                totals.cache_read_tokens,
+                totals.total_tokens
+            ),
+            (100, 20, 3, 80, 203)
+        );
+        assert!(
+            (totals.cost - (100.0 * 0.75 + 20.0 * 3.75 + 3.0 * 0.75 * 1.25 + 80.0 * 0.075) / 1e6)
+                .abs()
+                < 1e-12
+        );
+        assert_eq!(scan().files_parsed, 0);
+        source
+            .execute("INSERT INTO gen_metadata VALUES(2,?1)", [generation(b'b')])
+            .unwrap();
+        assert_eq!(scan().files_parsed, 1);
+        assert_eq!(summary().total_tokens, 406);
+        source
+            .execute("INSERT INTO gen_metadata VALUES(3,X'FF')", [])
+            .unwrap();
+        assert_eq!(scan().files_parsed, 0);
+        assert_eq!(summary().total_tokens, 406);
+        source
+            .execute(
+                "UPDATE gen_metadata SET data=?1 WHERE idx=3",
+                [generation(b'c')],
+            )
+            .unwrap();
+        assert_eq!(scan().files_parsed, 1);
+        assert_eq!(summary().total_tokens, 609);
+        source
+            .execute_batch("PRAGMA locking_mode=EXCLUSIVE; BEGIN EXCLUSIVE;")
+            .unwrap();
+        source
+            .execute("INSERT INTO gen_metadata VALUES(4,?1)", [generation(b'd')])
+            .unwrap();
+        source.execute_batch("COMMIT;").unwrap();
+        assert_eq!(scan().files_parsed, 0);
+        assert_eq!(summary().total_tokens, 609);
+        drop(source);
+        assert_eq!(scan().files_parsed, 1);
+        assert_eq!(summary().total_tokens, 812);
+        assert!(!path.with_extension("db-wal").exists());
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]

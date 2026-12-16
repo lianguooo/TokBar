@@ -192,16 +192,17 @@ fn refresh_pricing(
 /// dashboard aggregates do, or deleting a conversation makes today's number
 /// jump backwards even though its usage was deliberately retained.
 fn tray_usage_for_date(conn: &rusqlite::Connection, date: &str) -> rusqlite::Result<(f64, i64)> {
+    let counted = db::COUNTED_USAGE;
     conn.query_row(
-        "SELECT COALESCE(SUM(cost),0), COALESCE(SUM(tokens),0)
+        &format!("SELECT COALESCE(SUM(cost),0), COALESCE(SUM(tokens),0)
          FROM (
            SELECT calculated_cost AS cost,
                   total_tokens AS tokens
-           FROM entries WHERE date_local = ?1
+           FROM entries WHERE date_local = ?1 AND {counted}
            UNION ALL
            SELECT cost_calculate AS cost, total_tokens AS tokens
-           FROM usage_archive WHERE date_local = ?1
-         )",
+           FROM usage_archive WHERE date_local = ?1 AND {counted}
+         )"),
         [date],
         |row| Ok((row.get(0)?, row.get(1)?)),
     )
@@ -1064,7 +1065,14 @@ fn spawn_pricing_auto_refresh(handle: tauri::AppHandle) {
                 if let Ok(mut pricing) = state.pricing.lock() {
                     *pricing = PricingMap::load(Some(state.cache_dir.clone()));
                     if let Ok(conn) = state.conn.lock() {
-                        let _ = conn.execute("DELETE FROM scanned_files WHERE path IN (SELECT file_path FROM entries WHERE calculated_cost = 0 AND total_tokens > 0)", []);
+                        let counted = db::COUNTED_USAGE;
+                        let _ = conn.execute(
+                            &format!("DELETE FROM scanned_files WHERE path IN (
+                                SELECT file_path FROM entries
+                                WHERE calculated_cost = 0 AND total_tokens > 0 AND {counted}
+                            )"),
+                            [],
+                        );
                     }
                     if db::scan_all(&state.conn, &pricing, |_, _| {}).is_ok() {
                         let _ = handle.emit("data-updated", ());
@@ -1196,10 +1204,19 @@ fn get_session_models(
     state: tauri::State<AppState>,
     agent: String,
     session_id: String,
+    since_ms: Option<i64>,
+    until_ms: Option<i64>,
     cost_mode: Option<String>,
 ) -> Result<Vec<aggregate::ModelRow>, String> {
     let conn = state.conn.lock().map_err(|e| e.to_string())?;
-    aggregate::session_models(&conn, &agent, &session_id, parse_mode(cost_mode))
+    aggregate::session_models(
+        &conn,
+        &agent,
+        &session_id,
+        since_ms,
+        until_ms,
+        parse_mode(cost_mode),
+    )
 }
 
 fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
@@ -1403,19 +1420,23 @@ mod tests {
         let conn = rusqlite::Connection::open_in_memory().unwrap();
         conn.execute_batch(
             "CREATE TABLE entries (
+               agent TEXT NOT NULL, model TEXT NOT NULL,
                date_local TEXT NOT NULL,
                cost_usd REAL,
                calculated_cost REAL NOT NULL,
                total_tokens INTEGER NOT NULL
              );
              CREATE TABLE usage_archive (
+               agent TEXT NOT NULL, model TEXT NOT NULL,
                date_local TEXT NOT NULL,
                cost_calculate REAL NOT NULL,
                total_tokens INTEGER NOT NULL
              );
-             INSERT INTO entries VALUES ('2026-08-23', 999.0, 1.25, 1000);
-             INSERT INTO usage_archive VALUES ('2026-08-23', 2.75, 2000);
-             INSERT INTO usage_archive VALUES ('2026-08-22', 99.0, 99000);",
+             INSERT INTO entries VALUES ('antigravity','gemini-3.8-flash','2026-08-23', 999.0, 1.25, 1000);
+             INSERT INTO entries VALUES ('codex','antigravity/gemini-3.6-flash','2026-08-23', 1.0, 1.0, 1000);
+             INSERT INTO usage_archive VALUES ('codex','gemini-3.8-flash-high','2026-08-23', 2.0, 1500);
+             INSERT INTO usage_archive VALUES ('codex','gpt-5','2026-08-23', 2.75, 2000);
+             INSERT INTO usage_archive VALUES ('codex','gpt-5','2026-08-22', 99.0, 99000);",
         )
         .unwrap();
 

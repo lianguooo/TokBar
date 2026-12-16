@@ -75,6 +75,7 @@ export const AGENT_LABELS: Record<string, string> = {
   codex: "Codex CLI",
   kimi: "Kimi CLI",
   gemini: "Gemini CLI",
+  antigravity: "Antigravity",
   opencode: "OpenCode",
   openclaw: "OpenClaw",
   copilot: "Copilot CLI",
@@ -96,6 +97,7 @@ export const AGENT_COLORS: Record<string, string> = {
   codex: "var(--chart-2)",
   kimi: "var(--chart-3)",
   gemini: "var(--chart-4)",
+  antigravity: "color-mix(in srgb, var(--chart-2), var(--chart-3))",
   opencode: "var(--chart-5)",
 };
 

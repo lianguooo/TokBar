@@ -65,6 +65,7 @@ mod tests {
             timestamp_ms: 0,
             model: "gpt-6-astra".into(),
             reasoning_effort: String::new(),
+            service_tier: None,
             input_tokens: input,
             output_tokens: output,
             cache_creation_5m: write,

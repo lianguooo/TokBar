@@ -5,7 +5,7 @@
 //! cached tokens may or may not be included in the reported totals, so
 //! the input/cache split follows ccusage's overlap-subtraction rules.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use serde_json::Value;
@@ -41,8 +41,12 @@ struct Tokens {
 
 impl Tokens {
     fn is_zero(&self) -> bool {
-        self.input == 0 && self.output == 0 && self.cached == 0 && self.thoughts == 0
-            && self.tool == 0 && self.total == 0
+        self.input == 0
+            && self.output == 0
+            && self.cached == 0
+            && self.thoughts == 0
+            && self.tool == 0
+            && self.total == 0
     }
 }
 
@@ -56,38 +60,69 @@ fn parse_tokens(v: &Value) -> Option<Tokens> {
             .unwrap_or(0)
     };
     let t = Tokens {
-        input: pick(&["input", "prompt", "input_tokens", "prompt_tokens"]),
-        output: pick(&["output", "candidates", "output_tokens", "candidates_tokens"]),
-        cached: pick(&["cached", "cached_tokens"]),
-        thoughts: pick(&["thoughts", "reasoning", "thoughts_tokens", "reasoning_tokens"]),
-        tool: pick(&["tool", "tool_tokens"]),
-        total: pick(&["total", "total_tokens"]),
+        input: pick(&[
+            "input",
+            "prompt",
+            "input_tokens",
+            "prompt_tokens",
+            "promptTokenCount",
+        ]),
+        output: pick(&[
+            "output",
+            "candidates",
+            "output_tokens",
+            "candidates_tokens",
+            "candidatesTokenCount",
+        ]),
+        cached: pick(&["cached", "cached_tokens", "cachedContentTokenCount"]),
+        thoughts: pick(&[
+            "thoughts",
+            "reasoning",
+            "thoughts_tokens",
+            "reasoning_tokens",
+            "thoughtsTokenCount",
+        ]),
+        tool: pick(&["tool", "tool_tokens", "toolUsePromptTokenCount"]),
+        total: pick(&["total", "total_tokens", "totalTokenCount"]),
     };
     (!t.is_zero()).then_some(t)
 }
 
-/// Build a usage record from raw token counts. `always_subtract_cache`
-/// matches ccusage: aggregate stats always treat `cached` as overlapping
-/// input; direct events only when the totals indicate the overlap.
+fn message_tokens(msg: &Value) -> Option<Tokens> {
+    msg.get("tokens")
+        .and_then(parse_tokens)
+        .or_else(|| msg.get("usageMetadata").and_then(parse_tokens))
+}
+
 fn build_record(
     t: Tokens,
-    always_subtract_cache: bool,
     model: &str,
     session_id: &str,
     ts: i64,
     dedup_key: Option<String>,
 ) -> Option<UsageRecord> {
-    let mut input = t.input;
-    let cache_read = t.cached;
-    let direct_overlap = t.cached > 0
-        && t.total == t.input + t.output + t.thoughts + t.tool
-        && t.total != t.input + t.output + t.thoughts + t.tool + t.cached;
-    if always_subtract_cache || !direct_overlap {
-        input = input.saturating_sub(t.cached.min(input));
+    // Gemini promptTokenCount includes cache hits. Some exporters split
+    // them out: only keep that split when the reported total confirms it.
+    let mut output = t.output.checked_add(t.thoughts)?;
+    let prompt = t.input.checked_add(t.tool)?;
+    let base = prompt.checked_add(output)?;
+    let separate = t.cached > 0 && base.checked_add(t.cached) == Some(t.total);
+    let cache_read = if separate || t.input == 0 {
+        t.cached
+    } else {
+        t.cached.min(t.input)
+    };
+    let input = if separate {
+        t.input
+    } else {
+        t.input.saturating_sub(cache_read)
     }
-    // Tool tokens count as input; thoughts (reasoning) bill as output.
-    input += t.tool;
-    let mut output = t.output + t.thoughts;
+    .checked_add(t.tool)?;
+    if input.checked_add(output)?.checked_add(cache_read)? > i64::MAX as u64
+        || t.total > i64::MAX as u64
+    {
+        return None;
+    }
     if input == 0 && output == 0 && cache_read == 0 {
         if t.total == 0 {
             return None;
@@ -102,6 +137,7 @@ fn build_record(
         timestamp_ms: ts,
         model: model.to_string(),
         reasoning_effort: String::new(),
+        service_tier: None,
         input_tokens: input,
         output_tokens: output,
         cache_creation_5m: 0,
@@ -139,13 +175,16 @@ fn parse_jsonl(content: &str, file_stem: &str, fallback_ts: i64) -> Vec<UsageRec
     let mut session: Option<String> = None;
     let mut model: Option<String> = None;
     let mut records: Vec<UsageRecord> = Vec::new();
-    let mut by_id: HashMap<String, usize> = HashMap::new();
+    let mut snapshots = Vec::new();
 
     for line in content.lines() {
         let Ok(value) = serde_json::from_str::<Value>(line) else {
             continue;
         };
         if let Some(s) = util::get_str(&value, &["sessionId", "session_id"]) {
+            if session.as_deref() != Some(s) {
+                model = None;
+            }
             session = Some(s.to_string());
         }
         if let Some(m) = util::get_str(&value, &["model"]) {
@@ -154,7 +193,7 @@ fn parse_jsonl(content: &str, file_stem: &str, fallback_ts: i64) -> Vec<UsageRec
         let sid = session.clone().unwrap_or_else(|| file_stem.to_string());
 
         if value.get("type").and_then(Value::as_str) == Some("gemini") {
-            let Some(tokens) = value.get("tokens").and_then(parse_tokens) else {
+            let Some(tokens) = message_tokens(&value) else {
                 continue;
             };
             let ts = value
@@ -167,27 +206,23 @@ fn parse_jsonl(content: &str, file_stem: &str, fallback_ts: i64) -> Vec<UsageRec
                 .or_else(|| model.clone())
                 .unwrap_or_else(|| "unknown".to_string());
             let id = util::get_str(&value, &["id"]).map(str::to_string);
-            let dedup = id
-                .as_ref()
-                .map(|i| format!("gemini:{sid}:{i}"));
-            let Some(rec) = build_record(tokens, false, &m, &sid, ts, dedup) else {
+            let dedup = id.as_ref().map(|i| format!("gemini:{sid}:{i}"));
+            let Some(rec) = build_record(tokens, &m, &sid, ts, dedup) else {
                 continue;
             };
-            match id.and_then(|i| by_id.insert(i, records.len())) {
-                Some(prev) => records[prev] = rec,
-                None => records.push(rec),
-            }
-        } else if let Some(stats) = value.get("stats").or_else(|| {
-            value.get("result").and_then(|r| r.get("stats"))
-        }) {
+            records.push(rec);
+        } else if let Some(stats) = value
+            .get("stats")
+            .or_else(|| value.get("result").and_then(|r| r.get("stats")))
+        {
             let ts = value
                 .get("timestamp")
                 .and_then(util::ts_from_value)
                 .unwrap_or(fallback_ts);
-            records.extend(parse_stats(stats, model.as_deref(), &sid, ts));
+            snapshots.extend(parse_stats(stats, model.as_deref(), &sid, ts));
         }
     }
-    records
+    reconcile(records, snapshots)
 }
 
 /// Single-file JSON session: `messages` array, a bare direct event, or
@@ -196,8 +231,12 @@ fn parse_session_value(value: &Value, file_stem: &str, fallback_ts: i64) -> Vec<
     let session_id = util::get_str(value, &["sessionId", "session_id"])
         .map(str::to_string)
         .unwrap_or_else(|| file_stem.to_string());
-    let session_ts = util::get_str(value, &["startTime", "lastUpdated"])
-        .and_then(crate::adapters::claude::parse_timestamp_ms)
+    let session_ts = value
+        .get("timestamp")
+        .or_else(|| value.get("created_at"))
+        .or_else(|| value.get("startTime"))
+        .or_else(|| value.get("lastUpdated"))
+        .and_then(util::ts_from_value)
         .unwrap_or(fallback_ts);
     let mut records = Vec::new();
 
@@ -206,7 +245,7 @@ fn parse_session_value(value: &Value, file_stem: &str, fallback_ts: i64) -> Vec<
             if msg.get("type").and_then(Value::as_str) != Some("gemini") {
                 continue;
             }
-            let Some(tokens) = msg.get("tokens").and_then(parse_tokens) else {
+            let Some(tokens) = message_tokens(msg) else {
                 continue;
             };
             let ts = msg
@@ -218,23 +257,58 @@ fn parse_session_value(value: &Value, file_stem: &str, fallback_ts: i64) -> Vec<
             let dedup = util::get_str(msg, &["id"])
                 .map(|id| format!("gemini:{session_id}:{id}"))
                 .or_else(|| Some(format!("gemini:{session_id}:msg{i}")));
-            records.extend(build_record(tokens, false, model, &session_id, ts, dedup));
+            records.extend(build_record(tokens, model, &session_id, ts, dedup));
         }
     } else if value.get("type").and_then(Value::as_str) == Some("gemini") {
-        if let Some(tokens) = value.get("tokens").and_then(parse_tokens) {
+        if let Some(tokens) = message_tokens(value) {
             let model = util::get_str(value, &["model"]).unwrap_or("unknown");
-            let dedup = util::get_str(value, &["id"])
-                .map(|id| format!("gemini:{session_id}:{id}"));
-            records.extend(build_record(
-                tokens, false, model, &session_id, session_ts, dedup,
-            ));
+            let dedup = util::get_str(value, &["id"]).map(|id| format!("gemini:{session_id}:{id}"));
+            records.extend(build_record(tokens, model, &session_id, session_ts, dedup));
         }
     }
+    let mut snapshots = Vec::new();
     if let Some(stats) = value
         .get("stats")
         .or_else(|| value.get("result").and_then(|r| r.get("stats")))
     {
-        records.extend(parse_stats(stats, None, &session_id, session_ts));
+        snapshots = parse_stats(
+            stats,
+            util::get_str(value, &["model"]),
+            &session_id,
+            session_ts,
+        );
+    }
+    reconcile(records, snapshots)
+}
+
+// Streaming updates can repeat the same message many times. Keep the final
+// version, then use the last cumulative snapshot only for missing models.
+fn reconcile(messages: Vec<UsageRecord>, snapshots: Vec<UsageRecord>) -> Vec<UsageRecord> {
+    let mut records = Vec::new();
+    let mut by_id = HashMap::new();
+    for message in messages {
+        if let Some(key) = &message.dedup_key {
+            let slot = *by_id.entry(key.clone()).or_insert(records.len());
+            if slot < records.len() {
+                records[slot] = message;
+                continue;
+            }
+        }
+        records.push(message);
+    }
+    let mut covered = HashSet::new();
+    let mut detailed = HashSet::new();
+    for record in &records {
+        covered.insert((record.session_id.clone(), record.model.clone()));
+        detailed.insert(record.session_id.clone());
+    }
+    for snapshot in snapshots.into_iter().rev() {
+        if snapshot.model == "unknown" && detailed.contains(&snapshot.session_id) {
+            continue;
+        }
+        if covered.insert((snapshot.session_id.clone(), snapshot.model.clone())) {
+            records.push(snapshot);
+        }
     }
     records
 }
@@ -256,13 +330,88 @@ fn parse_stats(
                 .or_else(|| parse_tokens(block));
             if let Some(t) = tokens {
                 let dedup = format!("gemini:{session_id}:stats:{model}:{ts}");
-                records.extend(build_record(t, true, model, session_id, ts, Some(dedup)));
+                records.extend(build_record(t, model, session_id, ts, Some(dedup)));
             }
         }
-    } else if let Some(t) = stats.get("tokens").and_then(parse_tokens).or_else(|| parse_tokens(stats)) {
+    } else if let Some(t) = stats
+        .get("tokens")
+        .and_then(parse_tokens)
+        .or_else(|| parse_tokens(stats))
+    {
         let model = model_hint.unwrap_or("unknown");
         let dedup = format!("gemini:{session_id}:stats:{model}:{ts}");
-        records.extend(build_record(t, true, model, session_id, ts, Some(dedup)));
+        records.extend(build_record(t, model, session_id, ts, Some(dedup)));
     }
     records
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn cached_prompt_is_disjoint_and_thinking_and_tools_count_once() {
+        for tokens in [
+            json!({"input":100, "output":8, "cached":60, "thoughts":7, "tool":5, "total":120}),
+            json!({"input":40, "output":8, "cached":60, "thoughts":7, "tool":5, "total":120}),
+            json!({"input":100, "output":8, "cached":60, "thoughts":7, "tool":5}),
+        ] {
+            let value = json!({"type":"gemini","model":"gemini-3.8-flash","tokens":tokens});
+            let rows = parse_session_value(&value, "a", 1000);
+            assert_eq!(rows.len(), 1);
+            let r = &rows[0];
+            assert_eq!(
+                (
+                    r.input_tokens,
+                    r.output_tokens,
+                    r.cache_read_tokens,
+                    r.total_tokens()
+                ),
+                (45, 15, 60, 120)
+            );
+        }
+    }
+
+    #[test]
+    fn repeated_messages_and_session_stats_are_not_extra_requests() {
+        let line = |sid: &str, output| {
+            json!({"sessionId":sid,"type":"gemini","id":"id","model":"m","tokens":{"input":10,"output":output}}).to_string()
+        };
+        let stats = |n| {
+            json!({"sessionId":"a","stats":{"models":{"m":{"tokens":{"input":10,"output":3}},"other":{"tokens":{"input":n}}}}}).to_string()
+        };
+        let rows = parse_jsonl(
+            &[
+                line("a", 1),
+                line("a", 2),
+                line("a", 3),
+                stats(5),
+                stats(7),
+                line("b", 4),
+            ]
+            .join("\n"),
+            "f",
+            1000,
+        );
+        assert_eq!(rows.len(), 3);
+        assert_eq!(
+            rows.iter().map(UsageRecord::total_tokens).sum::<u64>(),
+            13 + 14 + 7
+        );
+        assert_eq!(rows[1].session_id, "b");
+    }
+
+    #[test]
+    fn session_messages_override_duplicate_summary_and_accept_api_metadata() {
+        let value = json!({"messages":[{"type":"gemini","model":"m","usageMetadata":{
+            "promptTokenCount":100,"cachedContentTokenCount":80,"candidatesTokenCount":10,
+            "thoughtsTokenCount":2,"toolUsePromptTokenCount":3,"totalTokenCount":115
+        }}],"stats":{"total_tokens":115}});
+        let rows = parse_session_value(&value, "s", 1000);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].total_tokens(), 115);
+        assert_eq!(rows[0].input_tokens, 23);
+        assert_eq!(rows[0].output_tokens, 12);
+    }
 }

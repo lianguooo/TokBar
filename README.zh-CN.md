@@ -49,12 +49,13 @@ TokBar 是一个跨平台桌面应用（macOS / Windows），用于分析你本�
 
 ## 支持的数据源
 
-开箱即用支持 15 个 AI Coding Agent（适配器逻辑移植自 ccusage）：
+开箱即用支持 16 个 AI Coding Agent。
 
 | Agent | 数据位置 | 格式 |
 |---|---|---|
 | Claude Code | `$CLAUDE_CONFIG_DIR` / `~/.config/claude/projects` / `~/.claude/projects` | JSONL |
 | Codex CLI (OpenAI) | `$CODEX_HOME` 下 `sessions/` 与 `archived_sessions/` | JSONL |
+| Antigravity | `~/.gemini/{antigravity,antigravity-ide,antigravity-cli}/conversations/*.db` | SQLite + Protobuf |
 | Gemini CLI | `$GEMINI_DATA_DIR` 或 `~/.gemini/tmp` | JSON / JSONL |
 | OpenCode | `$OPENCODE_DATA_DIR` 或 `~/.local/share/opencode` | SQLite + JSON |
 | OpenClaw | `$OPENCLAW_DIR` 或 `~/.openclaw` | JSONL |
@@ -88,7 +89,7 @@ TokBar 是一个跨平台桌面应用（macOS / Windows），用于分析你本�
 - 按 `messageId + requestId` 去重，冲突时保留 Token 更多的记录
 - LiteLLM 定价库（内嵌离线快照 + 可在线刷新），模型名三级匹配（精确 → 归一化 → 边界感知模糊匹配）
 - Cost Mode：`auto`（优先日志中的 costUSD）/ `calculate`（始终重算）/ `display`（只看 costUSD）
-- 每个模型的 Token 数与成本已与官方 ccusage CLI 对账，逐分钱一致
+- [Antigravity](docs/antigravity-usage.md) 按原生生成记录独立统计，排除旧 Codex 转发。待补价提示可逐项忽略或批量关闭，在「设置 → 定价数据」中恢复。
 
 ## 开发
 

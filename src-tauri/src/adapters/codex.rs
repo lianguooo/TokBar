@@ -15,10 +15,14 @@ struct RawLine {
     payload: Option<RawPayload>,
 }
 
-#[derive(Debug, Deserialize)]
-struct RawLineKind<'a> {
-    #[serde(rename = "type", borrow)]
-    kind: Option<&'a str>,
+impl RawLine {
+    fn starts_agent_turn(&self) -> bool {
+        self.kind.as_deref() == Some("inter_agent_communication_metadata")
+            && self
+                .payload
+                .as_ref()
+                .is_some_and(|p| p.trigger_turn != Some(false))
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -26,13 +30,36 @@ struct RawPayload {
     #[serde(rename = "type")]
     kind: Option<String>,
     info: Option<RawInfo>,
+    id: Option<String>,
+    thread_id: Option<String>,
+    response_id: Option<String>,
+    usage: Option<RawTokenUsage>,
+    subagent_history_start_ordinal: Option<usize>,
+    trigger_turn: Option<bool>,
+    thread_settings: Option<RawThreadSettings>,
+    service_tier: Option<String>,
     model: Option<String>,
     model_name: Option<String>,
     thread_source: Option<String>,
     source: Option<serde_json::Value>,
     multi_agent_version: Option<String>,
     effort: Option<String>,
+    reasoning_effort: Option<String>,
     collaboration_mode: Option<RawCollaborationMode>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawThreadSettings {
+    service_tier: Option<String>,
+}
+
+fn service_tier(value: &str) -> Option<&'static str> {
+    match value {
+        "default" | "standard" => Some("default"),
+        "fast" | "priority" => Some("priority"),
+        "ultrafast" => Some("ultrafast"),
+        _ => None,
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -42,12 +69,15 @@ struct RawCollaborationMode {
 
 #[derive(Debug, Deserialize)]
 struct RawCollaborationSettings {
+    model: Option<String>,
     reasoning_effort: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
 struct RawInfo {
     model: Option<String>,
+    service_tier: Option<String>,
+    reasoning_effort: Option<String>,
     last_token_usage: Option<RawTokenUsage>,
     /// Cumulative session totals; older Codex versions only write this,
     /// so per-turn usage is derived as the delta from the previous event.
@@ -210,7 +240,7 @@ pub fn collect_files() -> Vec<PathBuf> {
     files
 }
 
-/// Codex does not record the service tier per event; ccusage detects it
+/// Older Codex logs omit the service tier; ccusage detects it
 /// from `service_tier = "fast" | "priority"` in the Codex config.toml.
 /// Because the rollout carries no historical tier, the scanner samples
 /// this at scan time and records it on a timeline (see `db::scan_all`),
@@ -259,23 +289,22 @@ fn collect_jsonl(dir: &Path, files: &mut Vec<PathBuf>) {
     }
 }
 
-/// Parse a Codex session JSONL: "event_msg" lines whose payload is a
-/// "token_count" event carrying last_token_usage (per-turn deltas).
-/// Identical events across session files are deduplicated by content key,
-/// matching ccusage's codex adapter.
+/// 新日志用独立响应计量，旧日志从 token_count 还原请求。
 pub fn parse_file(path: &Path) -> Vec<UsageRecord> {
-    let Ok(content) = std::fs::read_to_string(path) else {
-        return Vec::new();
-    };
+    try_parse_file(path).unwrap_or_default()
+}
+
+pub(crate) fn try_parse_file(path: &Path) -> std::io::Result<Vec<UsageRecord>> {
+    let content = std::fs::read_to_string(path)?;
     let session_id = path
         .file_stem()
         .map(|s| s.to_string_lossy().to_string())
         .unwrap_or_default();
-    parse_content(&content, &session_id)
+    Ok(parse_content(&content, &session_id))
 }
 
 /// 解析单个 Codex rollout，并剔除子代理继承的父任务历史快照。
-/// 计费所需的 fast/priority 判定在 DB 层按时间轴决定，这里只输出原始模型名。
+/// 模型、思考强度、服务档位分别识别，缺失的档位在 DB 层按时间轴回退。
 fn parse_content(content: &str, session_id: &str) -> Vec<UsageRecord> {
     let mut records = Vec::new();
     let (project, title) = extract_meta(content);
@@ -295,90 +324,162 @@ fn parse_content(content: &str, session_id: &str) -> Vec<UsageRecord> {
         || session_meta
             .as_ref()
             .is_some_and(|meta| meta.thread_source.as_deref() == Some("subagent"));
-    let has_communication_boundary = is_subagent_rollout
-        && content
-            .lines()
-            .filter_map(|line| serde_json::from_str::<RawLineKind<'_>>(line.trim()).ok())
-            .any(|raw| raw.kind == Some("inter_agent_communication_metadata"));
-    // token_count events usually omit the model; track the session's
-    // current model from turn_context lines (ccusage parser behavior).
-    let mut current_model: Option<String> = None;
-    let mut current_effort: Option<String> = None;
-    let mut usage_tracker = UsageTracker::default();
-    // A new thread_spawn file can be scanned while inherited history is still
-    // being written, before its first communication boundary. Never bill that
-    // partial snapshot. Older standalone subagents (e.g. guardian) without a
-    // thread_spawn source and explicit v1 spawned agents retain their existing
-    // last/cumulative usage behavior (v1 has no communication marker).
+    let thread_id = session_meta.as_ref().and_then(|meta| meta.id.as_deref());
+    // 位置从文件首行（序号 0）开始数。自动审查线程可能先写入旧轮次的
+    // compacted / turn_context / token_count，再开始自己的设置及任务。
+    let history_start = session_meta
+        .as_ref()
+        .and_then(|meta| meta.subagent_history_start_ordinal)
+        .unwrap_or(0);
+    // v2 派生线程在首条启动消息到来前可能已被扫描。v1 和独立审查
+    // 线程没有启动消息，保留旧日志的计量方式。
     let uses_communication_protocol = session_meta
         .as_ref()
         .is_some_and(|meta| meta.multi_agent_version.as_deref() != Some("v1"));
-    let waits_for_boundary =
-        (is_spawned_thread && uses_communication_protocol) || has_communication_boundary;
-    let mut usage_started = !waits_for_boundary;
-    for line in content.lines() {
-        let line = line.trim();
-        if line.is_empty() {
-            continue;
-        }
-        let Ok(raw) = serde_json::from_str::<RawLine>(line) else {
+    let wait_for_message = (is_spawned_thread && uses_communication_protocol)
+        || (is_subagent_rollout
+            && content
+                .lines()
+                .skip(history_start)
+                .filter(|line| line.contains("inter_agent_communication_metadata"))
+                .filter_map(|line| serde_json::from_str::<RawLine>(line).ok())
+                .any(|raw| raw.starts_agent_turn()));
+    let mut started = !wait_for_message;
+    let mut current_model = session_meta
+        .as_ref()
+        .and_then(|m| m.model.clone().or_else(|| m.model_name.clone()));
+    let mut current_effort = None;
+    let mut thread_tier = None;
+    let mut turn_tier = None;
+    let mut usage_tracker = UsageTracker::default();
+    let mut responses = std::collections::HashSet::new();
+    let mut has_request_usage = false;
+    for (ordinal, line) in content.lines().enumerate() {
+        let Ok(raw) = serde_json::from_str::<RawLine>(line.trim()) else {
             continue;
         };
-
-        // 新版子代理从通信边界后开始计量，边界前累计值仍参与后续差分。
-        if waits_for_boundary && raw.kind.as_deref() == Some("inter_agent_communication_metadata") {
-            usage_started = true;
+        if ordinal >= history_start && raw.starts_agent_turn() {
+            started = true;
             continue;
         }
-
+        let kind = raw.kind.as_deref();
         let Some(payload) = raw.payload else { continue };
-        if let Some(m) = payload.model.clone().or_else(|| payload.model_name.clone()) {
-            if !m.is_empty() {
-                current_model = Some(m);
+        let event = payload.kind.as_deref();
+        // 历史快照仍是旧格式累计差分的基线，但不能改变当前线程的档位或开启计费。
+        if ordinal < history_start {
+            if kind == Some("event_msg") && event == Some("token_count") {
+                if let Some(info) = payload.info {
+                    usage_tracker.observe(info.total_token_usage, info.last_token_usage);
+                }
             }
+            continue;
         }
-        // 优先读取当前 turn 的 effort，兼容其位于协作模式 settings 中的日志结构。
-        if let Some(effort) = payload
-            .effort
-            .clone()
-            .filter(|effort| !effort.is_empty())
-            .or_else(|| {
-                payload
-                    .collaboration_mode
-                    .as_ref()
-                    .and_then(|mode| mode.settings.as_ref())
-                    .and_then(|settings| settings.reasoning_effort.clone())
-                    .filter(|effort| !effort.is_empty())
-            })
-        {
-            current_effort = Some(effort);
-        }
-        if raw.kind.as_deref() != Some("event_msg")
-            || payload.kind.as_deref() != Some("token_count")
+        if thread_id
+            .zip(payload.thread_id.as_deref())
+            .is_some_and(|(owner, source)| owner != source)
         {
             continue;
         }
-        let Some(info) = payload.info else { continue };
-        if let Some(m) = info.model.clone().filter(|m| !m.is_empty()) {
-            current_model = Some(m);
-        }
-        let usage = usage_tracker.observe(info.total_token_usage, info.last_token_usage);
-        if !usage_started {
+        if kind == Some("event_msg") && event == Some("thread_settings_applied") {
+            thread_tier = payload
+                .thread_settings
+                .and_then(|s| s.service_tier)
+                .as_deref()
+                .and_then(service_tier);
             continue;
         }
-        let Some(usage) = usage else { continue };
-        if usage.input_tokens == 0
-            && usage.cached_input_tokens == 0
-            && usage.cache_write_input_tokens == 0
-            && usage.output_tokens == 0
-            && usage.reasoning_output_tokens == 0
+        if kind == Some("event_msg") && event == Some("task_started") {
+            has_request_usage = false;
+            turn_tier = None;
+            continue;
+        }
+        if kind == Some("turn_context") {
+            let settings = payload.collaboration_mode.and_then(|m| m.settings);
+            if let Some(model) = payload
+                .model
+                .or(payload.model_name)
+                .or_else(|| settings.as_ref().and_then(|s| s.model.clone()))
+                .filter(|m| !m.is_empty())
+            {
+                current_model = Some(model);
+            }
+            current_effort = payload
+                .effort
+                .filter(|e| !e.is_empty())
+                .or(payload.reasoning_effort)
+                .or_else(|| settings.and_then(|s| s.reasoning_effort))
+                .filter(|e| !e.is_empty());
+            turn_tier = payload.service_tier.as_deref().and_then(service_tier);
+            has_request_usage = false;
+            continue;
+        }
+
+        if kind != Some("token_usage_record")
+            && !(kind == Some("event_msg") && event == Some("token_count"))
         {
             continue;
         }
-        let Some(ts) = raw.timestamp.as_deref().and_then(parse_timestamp_ms) else {
-            continue;
+        let timestamp = raw.timestamp.as_deref().and_then(parse_timestamp_ms);
+        // 仅本线程、带响应 ID 的真实用量优先。其后的 token_count 是
+        // 汇总回显，可能延迟或只更新上下文长度，不能作为另一次请求。
+        let mut tier = payload
+            .service_tier
+            .as_deref()
+            .and_then(service_tier)
+            .or(turn_tier)
+            .or(thread_tier);
+        let mut model = payload.model.or(payload.model_name);
+        let mut effort = payload.reasoning_effort.or(payload.effort);
+        let mut response = None;
+        let usage = if kind == Some("token_usage_record") {
+            if !started || timestamp.is_none() {
+                continue;
+            }
+            let (Some(id), Some(usage)) = (
+                payload.response_id.filter(|id| !id.is_empty()),
+                payload.usage,
+            ) else {
+                continue;
+            };
+            if usage.input_tokens == 0 && usage.output_tokens == 0 {
+                continue;
+            }
+            has_request_usage = true;
+            if !responses.insert(id.clone()) {
+                continue;
+            }
+            // A later legacy turn may resume with totals only, even if this
+            // request's token_count never arrived.
+            usage_tracker.observe(None, Some(usage));
+            response = Some(id);
+            usage
+        } else {
+            let Some(info) = payload.info else { continue };
+            let usage = usage_tracker.observe(
+                info.total_token_usage,
+                if has_request_usage {
+                    None
+                } else {
+                    info.last_token_usage
+                },
+            );
+            if !started || has_request_usage {
+                continue;
+            }
+            let Some(usage) = usage else { continue };
+            tier = info.service_tier.as_deref().and_then(service_tier).or(tier);
+            model = info.model.or(model);
+            effort = info.reasoning_effort.or(effort);
+            usage
         };
-        let model = current_model.clone().unwrap_or_else(|| "gpt-5".to_string());
+        let Some(ts) = timestamp else { continue };
+        if usage.input_tokens == 0 && usage.output_tokens == 0 {
+            continue;
+        }
+        let model = model
+            .filter(|m| !m.is_empty())
+            .or_else(|| current_model.clone())
+            .unwrap_or_else(|| "gpt-5".to_string());
         // Input includes both cache reads and writes. Normalize to disjoint
         // billing buckets, clamping malformed counters to the input total.
         // https://developers.openai.com/api/docs/guides/prompt-caching
@@ -387,18 +488,21 @@ fn parse_content(content: &str, session_id: &str) -> Vec<UsageRecord> {
             .cache_write_input_tokens
             .min(usage.input_tokens - cached);
         let fresh_input = usage.input_tokens - cached - written;
-        // Content-based dedup key: identical events in different session
-        // files (e.g. resumed sessions) count once.
-        let dedup_key = format!(
-            "codex:{}:{}:{}:{}:{}:{}:{}",
-            ts,
-            model,
-            usage.input_tokens,
-            cached,
-            written,
-            usage.output_tokens,
-            usage.reasoning_output_tokens
-        );
+        // 不同响应即使同毫秒、用量相同也要各计一次。旧日志才用内容键。
+        let dedup_key = response
+            .map(|id| format!("codex:response:{id}"))
+            .unwrap_or_else(|| {
+                format!(
+                    "codex:{}:{}:{}:{}:{}:{}:{}",
+                    ts,
+                    model,
+                    usage.input_tokens,
+                    cached,
+                    written,
+                    usage.output_tokens,
+                    usage.reasoning_output_tokens
+                )
+            });
         records.push(UsageRecord {
             title: title.clone(),
             agent: AGENT.to_string(),
@@ -406,7 +510,10 @@ fn parse_content(content: &str, session_id: &str) -> Vec<UsageRecord> {
             session_id: session_id.to_string(),
             timestamp_ms: ts,
             model,
-            reasoning_effort: current_effort.clone().unwrap_or_default(),
+            reasoning_effort: effort
+                .or_else(|| current_effort.clone())
+                .unwrap_or_default(),
+            service_tier: tier,
             input_tokens: fresh_input,
             output_tokens: usage.output_tokens,
             // The shared field also stores unsplit cache creation, not a
@@ -845,6 +952,111 @@ mod tests {
             );
             assert_eq!(r.total_tokens(), 55);
         }
+    }
+
+    #[test]
+    fn guardian_resume_skips_old_snapshot_even_before_own_task_is_written() {
+        let mut lines = vec![
+            r#"{"type":"session_meta","payload":{"id":"review","source":{"subagent":{"other":"guardian"}},"thread_source":"subagent","subagent_history_start_ordinal":5}}"#.to_string(),
+            r#"{"type":"compacted","payload":{}}"#.into(),
+            r#"{"type":"world_state","payload":{}}"#.into(),
+            r#"{"type":"turn_context","payload":{"model":"codex-auto-review","effort":"high"}}"#.into(),
+            resume_event(22, 1, serde_json::json!({
+                "total_token_usage":resume_usage(10000,500), "last_token_usage":resume_usage(400,40)
+            })),
+        ];
+        assert!(parse_content(&lines.join("\n"), "review").is_empty());
+        lines.extend([
+            r#"{"type":"event_msg","payload":{"type":"thread_settings_applied","thread_id":"review","thread_settings":{"service_tier":"default"}}}"#.into(),
+            r#"{"type":"event_msg","payload":{"type":"task_started"}}"#.into(),
+            r#"{"type":"turn_context","payload":{"model":"codex-auto-review","effort":"low"}}"#.into(),
+            resume_event(23, 1, serde_json::json!({"total_token_usage":resume_usage(10040,502)})),
+        ]);
+        let rows = parse_content(&lines.join("\n"), "review");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].total_tokens(), 42);
+        assert_eq!(rows[0].reasoning_effort, "low");
+        assert_eq!(rows[0].service_tier, Some("default"));
+    }
+
+    #[test]
+    fn nested_spawn_ignores_inherited_and_non_trigger_messages() {
+        let content = r#"
+{"type":"session_meta","payload":{"id":"child","source":{"subagent":{"thread_spawn":{"depth":2}}},"subagent_history_start_ordinal":3}}
+{"type":"inter_agent_communication_metadata","payload":{"trigger_turn":true}}
+{"type":"inter_agent_communication_metadata","payload":{"trigger_turn":false}}
+{"timestamp":"2026-12-14T10:00:00Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":100000}}}}
+{"type":"inter_agent_communication_metadata","payload":{"trigger_turn":true}}
+{"timestamp":"2026-12-14T10:00:01Z","type":"token_usage_record","payload":{"thread_id":"parent","response_id":"a","usage":{"input_tokens":90000}}}
+{"timestamp":"2026-12-14T10:00:02Z","type":"token_usage_record","payload":{"thread_id":"child","response_id":"b","usage":{"input_tokens":40,"output_tokens":2}}}
+"#;
+        let rows = parse_content(content.trim(), "child");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].total_tokens(), 42);
+    }
+
+    #[test]
+    fn responses_outweigh_stale_summaries_and_legacy_turns_still_work() {
+        let content = r#"
+{"type":"session_meta","payload":{"id":"root"}}
+{"type":"turn_context","payload":{"model":"base","effort":"max"}}
+{"timestamp":"2026-12-14T10:00:00Z","type":"token_usage_record","payload":{"thread_id":"root","model":"actual","response_id":"a","usage":{"input_tokens":100,"output_tokens":3}}}
+{"timestamp":"2026-12-14T10:00:00Z","type":"token_usage_record","payload":{"thread_id":"root","response_id":"b","usage":{"input_tokens":100,"output_tokens":3}}}
+{"timestamp":"2026-12-14T10:00:01Z","type":"token_usage_record","payload":{"thread_id":"root","response_id":"b","usage":{"input_tokens":100,"output_tokens":3}}}
+{"timestamp":"2026-12-14T10:00:02Z","type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":100,"output_tokens":3}}}}
+{"type":"turn_context","payload":{"model":"next"}}
+{"timestamp":"2026-12-15T10:00:01Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":250,"output_tokens":7}}}}
+"#;
+        let rows = parse_content(content, "root");
+        assert_eq!(
+            rows.iter()
+                .map(UsageRecord::total_tokens)
+                .collect::<Vec<_>>(),
+            [103, 103, 51]
+        );
+        assert_ne!(rows[0].dedup_key, rows[1].dedup_key);
+        assert_eq!(rows[0].model, "actual");
+        assert_eq!(rows[1].model, "base");
+        assert_eq!(rows[2].model, "next");
+        assert_eq!(rows[2].reasoning_effort, "");
+    }
+
+    #[test]
+    fn settings_and_request_overrides_are_scoped_to_the_owning_thread_and_turn() {
+        let content = r#"
+{"type":"session_meta","payload":{"id":"root"}}
+{"type":"event_msg","payload":{"type":"thread_settings_applied","thread_id":"root","thread_settings":{"service_tier":"priority"}}}
+{"type":"turn_context","payload":{"model":"base","effort":"high"}}
+{"type":"event_msg","payload":{"type":"thread_settings_applied","thread_id":"child","thread_settings":{"service_tier":"default"}}}
+{"type":"event_msg","payload":{"type":"collab_agent_spawn_end","model":"child-model","reasoning_effort":"low"}}
+{"timestamp":"2026-12-14T10:00:00Z","type":"event_msg","payload":{"type":"token_count","info":{"model":"override","last_token_usage":{"input_tokens":3}}}}
+{"timestamp":"2026-12-14T10:00:01Z","type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":5}}}}
+{"type":"turn_context","payload":{"collaboration_mode":{"settings":{"model":"new","reasoning_effort":"xhigh"}},"service_tier":"ultrafast"}}
+{"timestamp":"2026-12-14T10:00:02Z","type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":7}}}}
+{"type":"event_msg","payload":{"type":"thread_settings_applied","thread_id":"root","thread_settings":{"service_tier":"default"}}}
+{"type":"turn_context","payload":{"model":"new","reasoning_effort":"low"}}
+{"timestamp":"2026-12-14T10:00:03Z","type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":11}}}}
+"#;
+        let rows = parse_content(content, "root");
+        let labels: Vec<_> = rows
+            .iter()
+            .map(|r| {
+                (
+                    r.model.as_str(),
+                    r.reasoning_effort.as_str(),
+                    r.service_tier,
+                )
+            })
+            .collect();
+        assert_eq!(
+            labels,
+            [
+                ("override", "high", Some("priority")),
+                ("base", "high", Some("priority")),
+                ("new", "xhigh", Some("ultrafast")),
+                ("new", "low", Some("default")),
+            ]
+        );
     }
 
     /// Sanitized counters from a real 2026-08-21 parent/child rollout.

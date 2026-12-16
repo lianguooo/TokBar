@@ -144,6 +144,7 @@ fn record_from_value(
         timestamp_ms,
         model: normalize_model(model),
         reasoning_effort: String::new(),
+        service_tier: None,
         input_tokens: input,
         output_tokens: output,
         cache_creation_5m: cache_write,

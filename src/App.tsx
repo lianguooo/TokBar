@@ -4,12 +4,11 @@ import {
   useCallback,
   useEffect,
   useMemo,
+  useRef,
   useState,
 } from "react";
 import { onEvent } from "@/lib/api";
 import {
-  Info,
-  ChevronDown,
   BarChart3,
   Bot,
   Check,
@@ -33,6 +32,7 @@ import { useI18n, type I18nKey } from "@/lib/i18n";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Logo } from "@/components/Logo";
+import { PricingNotice, usePricingNotices } from "@/components/PricingNotice";
 import { UpdateBanner } from "@/components/UpdateBanner";
 
 // Lazy pages: keeps recharts and the page bodies out of the initial
@@ -111,6 +111,8 @@ function App() {
   const [page, setPage] = useState<Page>("overview");
   const [range, setRange] = useState<RangeKey>(loadRange);
   const [costMode, setCostMode] = useState<CostMode>(loadCostMode);
+  const pricingNotices = usePricingNotices();
+  const scanId = useRef(0);
   const [refreshKey, setRefreshKey] = useState(0);
   const [scanning, setScanning] = useState(false);
   const [lastScan, setLastScan] = useState<ScanStats | null>(null);
@@ -126,12 +128,14 @@ function App() {
   // milliseconds — without a minimum spin and a result label the click
   // looks like a no-op.
   const refresh = useCallback(async (feedback = false) => {
+    const id = ++scanId.current;
     setScanning(true);
     try {
       const [stats] = await Promise.all([
         api.refreshData(),
         feedback ? new Promise((r) => setTimeout(r, 500)) : null,
       ]);
+      if (id !== scanId.current) return;
       setLastScan(stats);
       setRefreshKey((k) => k + 1);
       if (feedback) {
@@ -141,7 +145,7 @@ function App() {
     } catch (e) {
       console.error("refresh failed:", e);
     } finally {
-      setScanning(false);
+      if (id === scanId.current) setScanning(false);
     }
   }, []);
 
@@ -156,6 +160,7 @@ function App() {
     const unlistenUpdate = onEvent("usage-updated", () => {
       setRefreshKey((k) => k + 1);
     });
+    const unlistenPricing = onEvent("data-updated", () => void refresh());
     const unlistenProgress = onEvent<{ done: number; total: number }>(
       "scan-progress",
       (e) => {
@@ -169,6 +174,7 @@ function App() {
       }
     });
     return () => {
+      unlistenPricing.then((fn) => fn());
       unlistenUpdate.then((fn) => fn());
       unlistenProgress.then((fn) => fn());
       unlistenNav.then((fn) => fn());
@@ -233,26 +239,11 @@ function App() {
           elsewhere) so data stays legible over the vibrancy. */}
       <div className="flex min-w-0 flex-1 flex-col bg-background">
         <UpdateBanner />
-        {!!lastScan?.unpricedModels?.length && (
-          <details className="group mx-6 mt-3 rounded-xl bg-muted/50 text-xs text-muted-foreground">
-            <summary className="flex cursor-pointer list-none items-center gap-2 rounded-xl px-3 py-2.5 transition-colors hover:bg-muted/70 focus-visible:outline-2 focus-visible:outline-ring [&::-webkit-details-marker]:hidden">
-              <Info className="h-4 w-4 shrink-0 text-amber-600 dark:text-amber-400" />
-              <span>{t("pricing.pending", { count: lastScan.unpricedModels.length })}</span>
-              <ChevronDown className="ml-auto h-3.5 w-3.5 transition-transform group-open:rotate-180" />
-            </summary>
-            <div className="space-y-3 px-3 pb-3 pt-1">
-              <p>{t("pricing.pendingHint")}</p>
-              <div className="flex flex-wrap gap-1.5">
-                {lastScan.unpricedModels.map((model) => (
-                  <span key={model} className="max-w-full break-all rounded-md bg-background/80 px-2 py-1 font-mono text-[11px]">{model}</span>
-                ))}
-              </div>
-              <Button variant="ghost" size="sm" className="h-7 px-2 text-xs" onClick={() => setPage("settings")}>
-                {t("pricing.openSettings")}
-              </Button>
-            </div>
-          </details>
-        )}
+        <PricingNotice
+          models={lastScan?.unpricedModels ?? []}
+          preferences={pricingNotices}
+          openSettings={() => setPage("settings")}
+        />
         <header
           data-tauri-drag-region
           className="flex items-center justify-between border-b border-border px-6 py-3"
@@ -340,6 +331,8 @@ function App() {
                 costMode={costMode}
                 onCostModeChange={setCostMode}
                 lastScan={lastScan}
+                pricingNotices={pricingNotices}
+                onPricingUpdated={refresh}
               />
             )}
           </Suspense>

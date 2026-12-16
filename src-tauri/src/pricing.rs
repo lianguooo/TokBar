@@ -303,6 +303,12 @@ const fn rates(
 /// GLM / MiniMax / StepFun / LongCat — the JSONL `message.model` carries
 /// the real model name, so pricing them here is all that's needed.
 const BUILTIN_PRICING: &[(&str, ModelPricing)] = &[
+    // Gemini API Standard, including thinking in output. Cache hits are 5%
+    // of input for these models. https://aistudio.google.com/docs/pricing
+    ("gemini-4-neon", rates(3e-6, 15e-6, None, Some(0.15e-6))),
+    ("gemini-4-carbon", rates(4e-6, 20e-6, None, Some(0.2e-6))),
+    ("gemini-4-hydrogen", rates(1.5e-6, 7.5e-6, None, Some(0.075e-6))),
+    ("gemini-4-argon", rates(4e-6, 20e-6, None, Some(0.2e-6))),
     // Official Anthropic pricing. cache write = 1.25x input, cache read = 0.1x
     // input, matching the LiteLLM snapshot's Opus/Sonnet entries.
     (
@@ -382,6 +388,26 @@ impl PricingMap {
             entries
                 .entry((*model).to_string())
                 .or_insert_with(|| pricing.clone());
+        }
+        // 新装或离线时也能在同一会话内切换标准、Fast 和 Ultrafast。
+        // https://developers.openai.com/api/docs/pricing
+        for (model, input) in [
+            ("gpt-6.2-astra", 8e-6),
+            ("gpt-6.2-sol", 2e-6),
+            ("gpt-6.3-astra", 8e-6),
+        ] {
+            entries.entry(model.into()).or_insert_with(|| {
+                let mut p = rates(input, input * 5., Some(input * 1.25), Some(input * 0.05));
+                for (key, factor) in [
+                    ("input_cost_per_token_priority", 2.),
+                    ("output_cost_per_token_priority", 10.),
+                    ("input_cost_per_token_above_272k_tokens", 2.),
+                    ("output_cost_per_token_above_272k_tokens", 7.5),
+                ] {
+                    p.extra.insert(key.into(), serde_json::json!(input * factor));
+                }
+                p
+            });
         }
         let corrections: serde_json::Value =
             serde_json::from_str(include_str!("../data/pricing-corrections.json"))
@@ -505,6 +531,20 @@ impl PricingMap {
                 return Some(p);
             }
         }
+        // Antigravity's thinking level changes token consumption, not the
+        // price per token. Exact names (including any provider rate) win.
+        if model.starts_with("gemini-") {
+            let base = match model.rsplit_once('-') {
+                Some((base, "low" | "medium" | "high" | "xhigh")) => base,
+                _ => model,
+            };
+            if let Some(p) = self.entries.get(base) {
+                return Some(p);
+            }
+            if base == "gemini-3.1-pro" {
+                return self.entries.get("gemini-3.1-pro-preview");
+            }
+        }
         let mut matches: Vec<_> = self
             .entries
             .iter()
@@ -590,6 +630,60 @@ fn contains_at_boundary(haystack: &str, needle: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn antigravity_effort_aliases_and_flash_rate_transition() {
+        let map = PricingMap::load(None);
+        let cutoff = chrono::DateTime::parse_from_rfc3339("2027-01-01T00:00:00Z")
+            .unwrap()
+            .timestamp_millis();
+        for name in [
+            "antigravity/gemini-3.6-flash-high",
+            "gemini-3.7-flash-medium",
+            "gemini-3.8-flash-high",
+        ] {
+            let p = map.resolve(name).unwrap();
+            let before = p.at_timestamp(cutoff - 1);
+            let after = p.at_timestamp(cutoff);
+            assert_eq!(
+                (before.input(), before.cache_read(), before.output()),
+                (0.75e-6, 0.075e-6, 3.75e-6)
+            );
+            assert_eq!(
+                (after.input(), after.cache_read(), after.output()),
+                (1.5e-6, 0.15e-6, 7.5e-6)
+            );
+        }
+        let pro = map.resolve("gemini-3.1-pro-low").unwrap();
+        assert_eq!(pro.for_prompt(200_000).input(), 2e-6);
+        assert_eq!(pro.for_prompt(200_001).input(), 4e-6);
+        let neon = map.resolve("gemini-4-neon-xhigh").unwrap();
+        assert_eq!(
+            (neon.input(), neon.cache_read(), neon.output()),
+            (3e-6, 0.15e-6, 15e-6)
+        );
+        assert!(map.resolve("gemini-3.8-flash-unknown").is_none());
+        assert!(map.resolve("gemini-4-unreleased-high").is_none());
+    }
+
+    #[test]
+    fn codex_ultrafast_uses_request_time_and_full_context() {
+        let pricing = PricingMap::load(None);
+        // 2027-03-01 00:00 PST，小于此时刻的历史调用仍享受推广价。
+        let cutoff = 1_803_888_000_000;
+        for (model, standard) in [("gpt-6.2-astra", 8e-6), ("gpt-6.2-sol", 2e-6)] {
+            let ultra = pricing.resolve(&format!("{model}-ultrafast")).unwrap();
+            let promo = ultra.at_timestamp(cutoff - 1).for_prompt(272_000);
+            let long = ultra.at_timestamp(cutoff - 1).for_prompt(272_001);
+            let regular = ultra.at_timestamp(cutoff).for_prompt(272_000);
+            assert!((promo.input() - standard * 3.).abs() < 1e-12);
+            assert!((long.cache_read() - promo.cache_read() * 2.).abs() < 1e-12);
+            assert!((long.cache_create() - promo.cache_create() * 2.).abs() < 1e-12);
+            assert!((long.output() - promo.output() * 1.5).abs() < 1e-12);
+            assert!((regular.input() - standard * 6.).abs() < 1e-12);
+        }
+        assert!(pricing.resolve("gpt-6.3-astra-ultrafast").is_none());
+    }
 
     #[test]
     fn auto_review_inherits_luna_standard_fast_and_long_context() {

@@ -55,8 +55,21 @@ function formatSessionId(sessionId: string): string {
 }
 
 function SessionModel({ model }: { model: string }) {
-  const fast = /-fast(?=·|$)/.test(model);
-  return <span className="inline-flex items-center gap-1">{shortModelName(model.replace(/-fast(?=·|$)/, ""))}{fast && <Zap role="img" aria-label="Fast" className="h-3.5 w-3.5 shrink-0 fill-yellow-400 text-yellow-500" />}</span>;
+  const speed = model.match(/-(ultrafast|fast)(?=·|$)/)?.[1];
+  return (
+    <span className="inline-flex items-center gap-1">
+      {shortModelName(model.replace(/-(ultrafast|fast)(?=·|$)/, ""))}
+      {speed && (
+        <Zap
+          role="img"
+          aria-hidden={speed === "ultrafast"}
+          aria-label={speed === "fast" ? "Fast" : undefined}
+          className="h-3.5 w-3.5 shrink-0 fill-yellow-400 text-yellow-500"
+        />
+      )}
+      {speed === "ultrafast" && "Ultrafast"}
+    </span>
+  );
 }
 
 function cachePercent(read: number | undefined, total: number) {
@@ -77,7 +90,6 @@ export function SessionsPage({
   const [search, setSearch] = useState("");
   const [agentFilter, setAgentFilter] = useState<string>("all");
   const [expanded, setExpanded] = useState<string | null>(null);
-  const [detail, setDetail] = useState<Record<string, ModelRow[]>>({});
   const { flags } = useFeatureFlags();
   // Deleting a log is permanent, so the trash icon only arms a confirmation
   // row that first shows what would actually be removed.
@@ -124,11 +136,6 @@ export function SessionsPage({
       return;
     }
     setExpanded(key);
-    if (!detail[key]) {
-      api
-        .getSessionModels(s.agent, s.sessionId, params.costMode)
-        .then((rows) => setDetail((d) => ({ ...d, [key]: rows })));
-    }
   };
 
   const requestDelete = async (s: SessionRow) => {
@@ -247,7 +254,8 @@ export function SessionsPage({
                   key={key}
                   session={s}
                   isOpen={isOpen}
-                  detail={detail[key]}
+                  params={params}
+                  refreshKey={refreshKey}
                   onToggle={() => toggleExpand(s)}
                   canDelete={
                     flags.sessionDeleteEnabled &&
@@ -285,7 +293,8 @@ interface PendingDelete {
 function SessionRowGroup({
   session: s,
   isOpen,
-  detail,
+  params,
+  refreshKey,
   onToggle,
   canDelete,
   showDeleteColumn,
@@ -296,7 +305,8 @@ function SessionRowGroup({
 }: {
   session: SessionRow;
   isOpen: boolean;
-  detail?: ModelRow[];
+  params: QueryParams;
+  refreshKey: number;
   onToggle: () => void;
   /** This row's log can be removed (agent supported). */
   canDelete: boolean;
@@ -405,74 +415,96 @@ function SessionRowGroup({
       {isOpen && (
         <TableRow className="hover:bg-transparent">
           <TableCell colSpan={columns} className="bg-muted/30 p-0">
-            {detail ? (
-              <table className="w-full text-xs">
-                <thead>
-                  <tr className="text-muted-foreground">
-                    <th className="px-10 py-2 text-left font-medium uppercase tracking-wide">
-                      {t("th.model")}
-                    </th>
-                    <th className="px-3 py-2 text-right font-medium uppercase tracking-wide">
-                      {t("th.input")}
-                    </th>
-                    <th className="px-3 py-2 text-right font-medium uppercase tracking-wide">
-                      {t("th.output")}
-                    </th>
-                    <th className="px-3 py-2 text-right font-medium uppercase tracking-wide">
-                      {t("th.cacheWrite")}
-                    </th>
-                    <th className="px-3 py-2 text-right font-medium uppercase tracking-wide">
-                      {t("th.cacheRead")}
-                    </th>
-                    <th className="px-3 py-2 text-right font-medium uppercase tracking-wide">
-                      {t("th.requests")}
-                    </th>
-                    <th className="px-3 py-2 text-right font-medium">{t("th.tokens")}</th>
-                    <th className="px-3 py-2 text-right font-medium">{t("th.cachePercent")}</th>
-                    <th className="px-3 py-2 text-right font-medium uppercase tracking-wide">
-                      {t("th.cost")}
-                    </th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {detail.map((m) => (
-                    <tr key={m.model} className="border-t border-border/50">
-                      <td className="px-10 py-2 font-medium">
-                        <SessionModel model={m.model} />
-                      </td>
-                      <td className="px-3 py-2 text-right tabular-nums">
-                        {formatTokens(m.inputTokens)}
-                      </td>
-                      <td className="px-3 py-2 text-right tabular-nums">
-                        {formatTokens(m.outputTokens)}
-                      </td>
-                      <td className="px-3 py-2 text-right tabular-nums">
-                        {formatTokens(m.cacheCreationTokens)}
-                      </td>
-                      <td className="px-3 py-2 text-right tabular-nums">
-                        {formatTokens(m.cacheReadTokens)}
-                      </td>
-                      <td className="px-3 py-2 text-right tabular-nums">
-                        {formatNumber(m.requests)}
-                      </td>
-                      <td className="px-3 py-2 text-right tabular-nums">{formatTokens(m.totalTokens)}</td>
-                      <td className="px-3 py-2 text-right tabular-nums" title={t("sessions.cachePercentHint")}>{cachePercent(m.cacheReadTokens, m.totalTokens)}</td>
-                      <td className="px-3 py-2 text-right font-medium tabular-nums">
-                        {formatCost(m.cost)}
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            ) : (
-              <div className="px-10 py-3">
-                <Skeleton className="h-8" />
-              </div>
-            )}
+            <SessionDetails
+              key={JSON.stringify([params.sinceMs, params.untilMs, params.costMode, refreshKey])}
+              session={s}
+              params={params}
+            />
           </TableCell>
         </TableRow>
       )}
     </>
+  );
+}
+
+function SessionDetails({ session, params }: { session: SessionRow; params: QueryParams }) {
+  const { t } = useI18n();
+  const [detail, setDetail] = useState<ModelRow[] | null>(null);
+  const [error, setError] = useState(false);
+  const [attempt, setAttempt] = useState(0);
+  const { agent, sessionId } = session;
+  const { sinceMs, untilMs, costMode } = params;
+
+  useEffect(() => {
+    let cancelled = false;
+    setError(false);
+    api.getSessionModels(agent, sessionId, costMode, { sinceMs, untilMs })
+      .then((rows) => !cancelled && setDetail(rows))
+      .catch(() => !cancelled && setError(true));
+    return () => { cancelled = true; };
+  }, [agent, sessionId, sinceMs, untilMs, costMode, attempt]);
+
+  if (error) return <LoadError onRetry={() => setAttempt((a) => a + 1)} />;
+  if (!detail) return <div className="px-10 py-3"><Skeleton className="h-8" /></div>;
+  return (
+    <table className="w-full text-xs">
+      <thead>
+        <tr className="text-muted-foreground">
+          <th className="px-10 py-2 text-left font-medium uppercase tracking-wide">
+            {t("th.model")}
+          </th>
+          <th className="px-3 py-2 text-right font-medium uppercase tracking-wide">
+            {t("th.input")}
+          </th>
+          <th className="px-3 py-2 text-right font-medium uppercase tracking-wide">
+            {t("th.output")}
+          </th>
+          <th className="px-3 py-2 text-right font-medium uppercase tracking-wide">
+            {t("th.cacheWrite")}
+          </th>
+          <th className="px-3 py-2 text-right font-medium uppercase tracking-wide">
+            {t("th.cacheRead")}
+          </th>
+          <th className="px-3 py-2 text-right font-medium uppercase tracking-wide">
+            {t("th.requests")}
+          </th>
+          <th className="px-3 py-2 text-right font-medium">{t("th.tokens")}</th>
+          <th className="px-3 py-2 text-right font-medium">{t("th.cachePercent")}</th>
+          <th className="px-3 py-2 text-right font-medium uppercase tracking-wide">
+            {t("th.cost")}
+          </th>
+        </tr>
+      </thead>
+      <tbody>
+        {detail.map((m) => (
+          <tr key={m.model} className="border-t border-border/50">
+            <td className="px-10 py-2 font-medium">
+              <SessionModel model={m.model} />
+            </td>
+            <td className="px-3 py-2 text-right tabular-nums">
+              {formatTokens(m.inputTokens)}
+            </td>
+            <td className="px-3 py-2 text-right tabular-nums">
+              {formatTokens(m.outputTokens)}
+            </td>
+            <td className="px-3 py-2 text-right tabular-nums">
+              {formatTokens(m.cacheCreationTokens)}
+            </td>
+            <td className="px-3 py-2 text-right tabular-nums">
+              {formatTokens(m.cacheReadTokens)}
+            </td>
+            <td className="px-3 py-2 text-right tabular-nums">
+              {formatNumber(m.requests)}
+            </td>
+            <td className="px-3 py-2 text-right tabular-nums">{formatTokens(m.totalTokens)}</td>
+            <td className="px-3 py-2 text-right tabular-nums" title={t("sessions.cachePercentHint")}>{cachePercent(m.cacheReadTokens, m.totalTokens)}</td>
+            <td className="px-3 py-2 text-right font-medium tabular-nums">
+              {formatCost(m.cost)}
+            </td>
+          </tr>
+        ))}
+      </tbody>
+    </table>
   );
 }
 

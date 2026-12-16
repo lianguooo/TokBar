@@ -174,6 +174,7 @@ pub fn parse_file(path: &Path) -> Vec<UsageRecord> {
             timestamp_ms: ts,
             model,
             reasoning_effort: String::new(),
+            service_tier: None,
             input_tokens: usage.input_tokens,
             output_tokens: usage.output_tokens,
             cache_creation_5m: cache_5m,

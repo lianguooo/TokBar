@@ -307,8 +307,14 @@ export const api = {
   getSources: () => call<SourceInfo[]>("get_sources"),
   previewRetention: () => call<RetentionPreview>("preview_retention"),
   cleanupOldSessions: () => call<RetentionResult>("cleanup_old_sessions"),
-  getSessionModels: (agent: string, sessionId: string, costMode?: CostMode) =>
-    call<ModelRow[]>("get_session_models", { agent, sessionId, costMode }),
+  getSessionModels: (
+    agent: string,
+    sessionId: string,
+    costMode?: CostMode,
+    range?: Pick<QueryParams, "sinceMs" | "untilMs">,
+  ) => call<ModelRow[]>("get_session_models", {
+    agent, sessionId, costMode, sinceMs: range?.sinceMs, untilMs: range?.untilMs,
+  }),
   getFeatureFlags: () => call<FeatureFlags>("get_feature_flags"),
   setFeatureFlag: (flag: FeatureFlagKey, enabled: boolean) =>
     call<FeatureFlags>("set_feature_flag", { flag, enabled }),

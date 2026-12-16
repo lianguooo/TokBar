@@ -1,4 +1,5 @@
 pub mod amp;
+pub mod antigravity;
 pub mod claude;
 pub mod codebuff;
 pub mod codex;
@@ -47,6 +48,12 @@ pub const ALL: &[AdapterDef] = &[
         data_dirs: kimi::data_dirs,
         collect_files: kimi::collect_files,
         parse_file: kimi::parse_file,
+    },
+    AdapterDef {
+        agent: antigravity::AGENT,
+        data_dirs: antigravity::data_dirs,
+        collect_files: antigravity::collect_files,
+        parse_file: antigravity::parse_file,
     },
     AdapterDef {
         agent: gemini::AGENT,

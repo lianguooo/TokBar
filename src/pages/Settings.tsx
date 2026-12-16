@@ -28,6 +28,7 @@ import {
   agentBrand,
   subscriptionBrand,
 } from "@/components/BrandIcon";
+import { IgnoredPricingModels, type PricingPreferences } from "@/components/PricingNotice";
 import { SoftwareUpdateCard } from "@/components/SoftwareUpdateCard";
 import { ACCENTS, useTheme, type AccentKey, type ThemeMode } from "@/lib/theme";
 import { cn } from "@/lib/utils";
@@ -49,10 +50,14 @@ export function SettingsPage({
   costMode,
   onCostModeChange,
   lastScan,
+  pricingNotices,
+  onPricingUpdated,
 }: {
   costMode: CostMode;
   onCostModeChange: (mode: CostMode) => void;
   lastScan: ScanStats | null;
+  pricingNotices: PricingPreferences;
+  onPricingUpdated: () => Promise<void>;
 }) {
   const { t, lang, setLang } = useI18n();
   const { mode, accent, setMode, setAccent } = useTheme();
@@ -74,6 +79,7 @@ export function SettingsPage({
     setPricingMsg(null);
     try {
       const count = await api.refreshPricing();
+      await onPricingUpdated();
       setPricingMsg({
         ok: true,
         text: t("settings.pricingRefreshed", { count }),
@@ -581,6 +587,7 @@ export function SettingsPage({
               </span>
             )}
           </div>
+          <IgnoredPricingModels preferences={pricingNotices} />
         </CardContent>
       </Card>
     </div>

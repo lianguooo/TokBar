@@ -184,6 +184,7 @@ fn record(
         timestamp_ms: ts,
         model: model.to_string(),
         reasoning_effort: String::new(),
+        service_tier: None,
         input_tokens: input,
         output_tokens: output,
         cache_creation_5m: cache_creation,

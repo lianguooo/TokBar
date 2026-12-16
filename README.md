@@ -49,12 +49,13 @@ It is not a chat client. It is the dashboard for where your tokens and money go,
 
 ## Supported data sources
 
-15 AI coding agents out of the box (adapter logic ported from ccusage):
+TokBar supports 16 AI coding agents.
 
 | Agent | Location | Format |
 |---|---|---|
 | Claude Code | `$CLAUDE_CONFIG_DIR` / `~/.config/claude/projects` / `~/.claude/projects` | JSONL |
 | Codex CLI (OpenAI) | `sessions/` and `archived_sessions/` under `$CODEX_HOME` | JSONL |
+| Antigravity | `~/.gemini/{antigravity,antigravity-ide,antigravity-cli}/conversations/*.db` | SQLite + Protobuf |
 | Gemini CLI | `$GEMINI_DATA_DIR` or `~/.gemini/tmp` | JSON / JSONL |
 | OpenCode | `$OPENCODE_DATA_DIR` or `~/.local/share/opencode` | SQLite + JSON |
 | OpenClaw | `$OPENCLAW_DIR` or `~/.openclaw` | JSONL |
@@ -88,7 +89,7 @@ Parsing and billing logic is ported from [ccusage](https://github.com/ryoppippi/
 - Deduplication by `messageId + requestId`, keeping the record with more tokens on conflict
 - LiteLLM pricing (embedded offline snapshot + online refresh) with three-level model-name matching
 - Cost modes: `auto` (prefer logged costUSD) / `calculate` (always recompute) / `display` (logged costUSD only)
-- Per-model token counts and costs reconcile to the cent with the official ccusage CLI
+- [Antigravity](docs/antigravity-usage.md) uses native generation records and excludes legacy Codex relays from totals. Dismiss individual or all current pricing alerts and restore them in Settings → Pricing Data.
 
 ## Development
 

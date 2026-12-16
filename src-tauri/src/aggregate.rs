@@ -3,6 +3,7 @@ use rusqlite::{params, Connection};
 use serde::Serialize;
 
 use crate::cost::CostMode;
+use crate::db::COUNTED_USAGE;
 
 const MILLIS_PER_HOUR: i64 = 3_600_000;
 
@@ -24,7 +25,7 @@ fn archive_cost_expr(mode: CostMode) -> &'static str {
 }
 
 fn range_clause(since_ms: Option<i64>, until_ms: Option<i64>) -> String {
-    let mut clause = String::from("1=1");
+    let mut clause = String::from(COUNTED_USAGE);
     if let Some(s) = since_ms {
         clause.push_str(&format!(" AND timestamp_ms >= {s}"));
     }
@@ -37,7 +38,7 @@ fn range_clause(since_ms: Option<i64>, until_ms: Option<i64>) -> String {
 /// Archived usage is intentionally day-granular. App ranges are aligned to
 /// local day boundaries; an exclusive `until` therefore maps to `< YYYY-MM-DD`.
 fn archive_range_clause(since_ms: Option<i64>, until_ms: Option<i64>) -> String {
-    let mut clause = String::from("1=1");
+    let mut clause = String::from(COUNTED_USAGE);
     if let Some(s) = since_ms.and_then(|ms| Local.timestamp_millis_opt(ms).single()) {
         clause.push_str(&format!(" AND date_local >= '{}'", s.format("%Y-%m-%d")));
     }
@@ -363,27 +364,34 @@ pub fn models(
     Ok(rows)
 }
 
-// Match the same historical tier observation used when calculating cost.
-const SESSION_MODEL: &str = "CASE WHEN agent = 'codex' AND model NOT LIKE '%-fast'
- AND COALESCE((SELECT fast FROM codex_tier_history WHERE observed_at_ms <= entries.timestamp_ms
- ORDER BY observed_at_ms DESC LIMIT 1), 0) = 1 THEN model || '-fast' ELSE model END";
+// 与扫描计费的 TierAxis::price_model 保持一致。列表和明细共用同一分组名称。
+const SESSION_MODEL: &str = "(CASE
+ WHEN agent != 'codex' OR model LIKE '%-fast' OR model LIKE '%-ultrafast' THEN model
+ WHEN service_tier = 'ultrafast' THEN model || '-ultrafast'
+ WHEN service_tier = 'priority' OR (service_tier IS NULL AND
+    (SELECT fast FROM codex_tier_history WHERE observed_at_ms <= entries.timestamp_ms
+     ORDER BY observed_at_ms DESC LIMIT 1) = 1) THEN model || '-fast'
+ ELSE model END) || CASE WHEN reasoning_effort = '' THEN '' ELSE '·' || reasoning_effort END";
 
 /// Per-model breakdown for one session (expandable session detail).
 pub fn session_models(
     conn: &Connection,
     agent: &str,
     session_id: &str,
+    since_ms: Option<i64>,
+    until_ms: Option<i64>,
     mode: CostMode,
 ) -> Result<Vec<ModelRow>, String> {
     let cost = cost_expr(mode);
     let display_model = SESSION_MODEL;
+    let range = range_clause(since_ms, until_ms);
     let mut stmt = conn
         .prepare(&format!(
             "SELECT {display_model} AS display_model, COALESCE(SUM({cost}),0),
                     COALESCE(SUM(input_tokens),0), COALESCE(SUM(output_tokens),0),
                     COALESCE(SUM(cache_creation_5m + cache_creation_1h),0),
                     COALESCE(SUM(cache_read_tokens),0), COALESCE(SUM(total_tokens),0), COUNT(*)
-             FROM entries WHERE agent = ?1 AND session_id = ?2
+             FROM entries WHERE agent = ?1 AND session_id = ?2 AND {range}
              GROUP BY display_model ORDER BY 2 DESC"
         ))
         .map_err(|e| e.to_string())?;
@@ -438,10 +446,7 @@ pub fn sessions(
         .prepare(&format!(
             "SELECT session_id, agent, project, MAX(title), MIN(timestamp_ms), MAX(timestamp_ms),
                     COALESCE(SUM({cost}),0), COALESCE(SUM(total_tokens),0), COUNT(*),
-                    GROUP_CONCAT(DISTINCT CASE
-                        WHEN reasoning_effort = '' THEN {display_model}
-                        ELSE ({display_model}) || '·' || reasoning_effort
-                    END), COALESCE(SUM(cache_read_tokens),0)
+                    GROUP_CONCAT(DISTINCT {display_model}), COALESCE(SUM(cache_read_tokens),0)
              FROM entries WHERE {range}
              GROUP BY agent, session_id ORDER BY MAX(timestamp_ms) DESC LIMIT ?1"
         ))
@@ -661,7 +666,7 @@ mod tests {
                input_tokens INTEGER NOT NULL, output_tokens INTEGER NOT NULL,
                cache_creation_5m INTEGER NOT NULL, cache_creation_1h INTEGER NOT NULL,
                cache_read_tokens INTEGER NOT NULL, total_tokens INTEGER NOT NULL,
-               cost_usd REAL, calculated_cost REAL NOT NULL
+               cost_usd REAL, calculated_cost REAL NOT NULL, service_tier TEXT
              );
              CREATE TABLE usage_archive (
                source_key TEXT NOT NULL, date_local TEXT NOT NULL, agent TEXT NOT NULL,
@@ -677,7 +682,7 @@ mod tests {
         conn.execute(
             "INSERT INTO entries VALUES
              ('codex','live-session','project','title',2000,'2026-08-20','gpt-live','',
-              10,20,3,4,5,42,2.0,3.0)",
+              10,20,3,4,5,42,2.0,3.0,NULL)",
             [],
         )
         .unwrap();
@@ -697,16 +702,96 @@ mod tests {
         conn.execute_batch("CREATE TABLE codex_tier_history (observed_at_ms INTEGER, fast INTEGER);
             INSERT INTO codex_tier_history VALUES (2100,1),(3100,0);
             INSERT INTO entries SELECT agent,session_id,project,title,2500,date_local,model,reasoning_effort,
-              input_tokens,output_tokens,cache_creation_5m,cache_creation_1h,cache_read_tokens,total_tokens,cost_usd,calculated_cost FROM entries;").unwrap();
+              input_tokens,output_tokens,cache_creation_5m,cache_creation_1h,cache_read_tokens,total_tokens,cost_usd,calculated_cost,service_tier FROM entries;").unwrap();
         let rows = sessions(&conn, None, None, CostMode::Calculate, 100).unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].cache_read_tokens, 10);
         assert_eq!(rows[0].total_tokens, 84);
         assert!(rows[0].models.split(',').any(|m| m == "gpt-live-fast"));
         assert!(rows[0].models.split(',').any(|m| m == "gpt-live"));
-        let details = session_models(&conn, "codex", "live-session", CostMode::Calculate).unwrap();
+        let details = session_models(
+            &conn,
+            "codex",
+            "live-session",
+            None,
+            None,
+            CostMode::Calculate,
+        )
+        .unwrap();
         assert_eq!(details.len(), 2);
-        assert!(details.iter().any(|m| m.model == "gpt-live-fast" && m.cache_read_tokens == 5));
+        assert!(details
+            .iter()
+            .any(|m| m.model == "gpt-live-fast" && m.cache_read_tokens == 5));
+    }
+
+    #[test]
+    fn codex_forwarding_is_excluded_without_removing_native_or_archived_facts() {
+        let conn = analytics_conn();
+        conn.execute_batch("
+            CREATE TABLE codex_tier_history (observed_at_ms INTEGER, fast INTEGER);
+            INSERT INTO entries VALUES
+              ('codex','live-session','project','',2200,'2026-08-20','antigravity/gemini-3.6-flash-high','',10,20,0,0,0,30,NULL,1,NULL),
+              ('codex','relay-only','project','',2300,'2026-09-14','gemini-3.8-flash-high','',10,20,0,0,0,30,NULL,1,NULL),
+              ('antigravity','native','Antigravity','',2400,'2026-09-14','gemini-3.8-flash-high','',10,20,0,0,0,30,NULL,1,NULL);
+            INSERT INTO usage_archive VALUES
+              ('relay','2026-09-12','codex','gemini-3.8-flash-high',1,2,0,0,0,3,1,5,5,5,1000);
+        ").unwrap();
+        let mode = CostMode::Calculate;
+        let overview = overview(&conn, None, None, mode).unwrap();
+        assert_eq!(
+            (
+                overview.totals.total_tokens,
+                overview.totals.requests,
+                overview.totals.sessions,
+                overview.totals.active_days
+            ),
+            (492, 4, 2, 3)
+        );
+        assert_eq!(overview.totals.cost, 12.0);
+        assert_eq!(models(&conn, None, None, mode).unwrap().len(), 3);
+        assert_eq!(
+            daily(&conn, None, None, mode)
+                .unwrap()
+                .iter()
+                .map(|r| r.total_tokens)
+                .sum::<i64>(),
+            492
+        );
+        assert_eq!(
+            hourly(&conn, None, None, mode)
+                .unwrap()
+                .iter()
+                .map(|r| r.total_tokens)
+                .sum::<i64>(),
+            72
+        );
+        assert_eq!(sessions(&conn, None, None, mode, 10).unwrap().len(), 2);
+        assert_eq!(
+            session_models(&conn, "codex", "live-session", None, None, mode)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(
+            session_models(&conn, "codex", "relay-only", None, None, mode)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            projects(&conn, None, None, mode, 10)
+                .unwrap()
+                .iter()
+                .map(|r| r.total_tokens)
+                .sum::<i64>(),
+            72
+        );
+        assert_eq!(blocks(&conn, None, mode, 5.).unwrap()[0].total_tokens, 72);
+        assert_eq!(
+            conn.query_row("SELECT sum(total_tokens) FROM usage_archive", [], |r| r
+                .get::<_, i64>(0))
+                .unwrap(),
+            423
+        );
     }
 
     #[test]

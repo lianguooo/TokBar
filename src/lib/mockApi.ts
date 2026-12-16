@@ -109,12 +109,13 @@ function makeRng(seed: number) {
   };
 }
 
-const AGENTS = ["claude-code", "codex", "kimi"] as const;
+const AGENTS = ["claude-code", "codex", "kimi", "antigravity"] as const;
 /** Rough daily spend scale per agent, in USD. */
 const AGENT_SCALE: Record<string, number> = {
   "claude-code": 27.4,
   codex: 9.6,
   kimi: 1.7,
+  antigravity: 3.2,
 };
 const AGENT_MODELS: Record<string, [string, number][]> = {
   "claude-code": [
@@ -123,6 +124,7 @@ const AGENT_MODELS: Record<string, [string, number][]> = {
   ],
   codex: [["gpt-5.2-codex", 1]],
   kimi: [["kimi-k2.6", 1]],
+  antigravity: [["gemini-3.8-flash", 0.7], ["gemini-4-neon", 0.3]],
 };
 const PROJECTS = [
   "TokBar",
@@ -305,15 +307,16 @@ function models(rows: DailyRow[]): ModelRow[] {
   return [...acc.values()].sort((a, b) => b.cost - a.cost);
 }
 
+const previewNow = Date.now();
+
 function sessions(args?: Record<string, unknown>): SessionRow[] {
   const rnd = makeRng(777);
   const sinceMs = (args?.sinceMs as number | undefined) ?? 0;
-  const now = Date.now();
+  const untilMs = (args?.untilMs as number | undefined) ?? Infinity;
   const out: SessionRow[] = [];
   for (let i = 0; i < 24; i++) {
     const agent = AGENTS[i % AGENTS.length];
-    const lastTs = now - Math.round(rnd() * 28 * DAY);
-    if (lastTs < sinceMs) continue;
+    const lastTs = previewNow - Math.round(rnd() * 28 * DAY);
     const cost = AGENT_SCALE[agent] * (0.1 + rnd() * 0.9);
     out.push({
       sessionId: `${agent.slice(0, 2)}-${(rnd() * 0xffffff) .toString(16).slice(0, 6)}${i}`,
@@ -325,10 +328,28 @@ function sessions(args?: Record<string, unknown>): SessionRow[] {
       cost,
       totalTokens: Math.round(cost * 830_000),
       requests: Math.max(2, Math.round(cost * 12)),
-      models: (AGENT_MODELS[agent] ?? []).map(([m]) => m).join(","),
+      models: agent === "codex"
+        ? "gpt-6.2-astra·high,gpt-6.2-astra-fast·xhigh,gpt-6.2-astra-ultrafast·xhigh"
+        : (AGENT_MODELS[agent] ?? []).map(([m]) => m).join(","),
     });
   }
-  return out.sort((a, b) => b.lastTs - a.lastTs);
+  return out.filter((s) => s.lastTs >= sinceMs && s.lastTs < untilMs).sort((a, b) => b.lastTs - a.lastTs);
+}
+
+function sessionModels(args?: Record<string, unknown>): ModelRow[] {
+  const session = sessions(args).find((s) => s.agent === args?.agent && s.sessionId === args?.sessionId);
+  if (!session) return [];
+  const names = session.models.split(",");
+  return names.map((model, i) => {
+    const part = (total: number) => Math.floor(total * (i + 1) / names.length) - Math.floor(total * i / names.length);
+    const totalTokens = part(session.totalTokens);
+    const outputTokens = Math.floor(totalTokens * 0.05);
+    return {
+      model, totalTokens, outputTokens, inputTokens: totalTokens - outputTokens,
+      cacheReadTokens: 0, cacheCreationTokens: 0, requests: part(session.requests),
+      cost: session.cost / names.length,
+    };
+  });
 }
 
 function projects(rows: DailyRow[]): ProjectRow[] {
@@ -400,6 +421,7 @@ function sources(): SourceInfo[] {
     ["claude-code", [`${home}.claude/projects`], 412],
     ["codex", [`${home}.codex/sessions`, `${home}.codex/archived_sessions`], 187],
     ["kimi", [`${home}.kimi/sessions`], 36],
+    ["antigravity", [`${home}.gemini/antigravity/conversations`], 24],
   ];
   const inactive = [
     "gemini",
@@ -481,7 +503,8 @@ export async function mockInvoke<T>(
   switch (cmd) {
     case "refresh_data":
       return {
-        filesTotal: 507,
+        filesTotal: 659,
+        unpricedModels: ["relay/custom-pro", "local/testing-model"],
         filesParsed: 3,
         filesRemoved: 0,
         entriesInserted: 42,
@@ -518,11 +541,7 @@ export async function mockInvoke<T>(
       } satisfies RetentionResult as T;
     }
     case "get_session_models":
-      return models(
-        filtered({ sinceMs: Date.now() - 7 * DAY }).filter(
-          (r) => r.agent === (args?.agent as string),
-        ),
-      ) as T;
+      return sessionModels(args) as T;
     case "get_feature_flags":
       return { ...flags } as T;
     case "set_feature_flag": {

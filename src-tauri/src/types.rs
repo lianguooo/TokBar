@@ -19,6 +19,9 @@ pub struct UsageRecord {
     pub model: String,
     /// 模型调用时的思考强度；不提供该信息的 Agent 保持为空。
     pub reasoning_effort: String,
+    /// Codex 日志明确给出的服务档位。缺失时由扫描器查历史配置，其他来源留空。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub service_tier: Option<&'static str>,
     pub input_tokens: u64,
     pub output_tokens: u64,
     /// 5-minute ephemeral cache creation tokens (or total cache creation
