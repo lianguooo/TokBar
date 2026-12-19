@@ -218,6 +218,7 @@ pub fn begin_add_account(
     let store = store_dir(cache_dir);
     let backend = keychain::default_backend()?;
     let normalized = clashfast_node.normalized();
+    ensure_inactive_archived(&store, &load_metadata(&store)?, backend.as_ref())?;
     let pending = client(clashfast).run(&normalized.node_id, Restart::Always, || {
         begin_add_with_backend(
             &store,
@@ -247,6 +248,7 @@ pub fn switch_account(
 
     let target = load_switch_target(&store, account_id)?;
     let metadata = load_metadata(&store)?;
+    ensure_inactive_archived(&store, &metadata, backend.as_ref())?;
     if let Some(live) = backend.read_live()? {
         if matching_account(
             &store,
@@ -268,7 +270,10 @@ pub fn switch_account(
         state: state_with_backend(&store, backend.as_ref())?,
         changed: true,
         message: if changed {
-            format!("已切换到账号 {}", account.name)
+            format!(
+                "已恢复账号 {} 的本地凭据，已请求启动 Antigravity",
+                account.name
+            )
         } else {
             format!("已请求重启 Antigravity，当前账号 {}", account.name)
         },
@@ -478,6 +483,7 @@ fn begin_add_with_backend(
     if live.as_ref().is_some_and(|snapshot| !snapshot.is_valid()) {
         return Err("Antigravity 当前凭据无效，已中止操作".into());
     }
+    ensure_inactive_archived(store_dir, &metadata, backend)?;
     let selection = valid_selection(metadata.selection.clone(), &metadata.accounts);
     let previous_metadata = metadata.clone();
     let mut created_archive: Option<PathBuf> = None;
@@ -636,6 +642,7 @@ fn switch_with_backend(
         return Ok((account, false));
     }
     if !same_login {
+        ensure_inactive_archived(store_dir, &metadata, backend)?;
         backend
             .write_live(&target_snapshot)
             .map_err(|error| rollback_live(backend, previous_live.as_ref(), error))?;
@@ -784,6 +791,24 @@ fn delete_with_backend(
         }
     }
     Ok(account)
+}
+
+/// 旧版本可能只写了凭据却未切换标记。允许从已有备份恢复，拒绝清理未收录的凭据。
+fn ensure_inactive_archived(
+    store: &Path,
+    metadata: &Metadata,
+    backend: &dyn CredentialBackend,
+) -> Result<(), String> {
+    let Some(payload) = backend.inactive_payload()? else {
+        return Ok(());
+    };
+    if metadata.accounts.iter().any(|account| {
+        read_archive(store, &account.id)
+            .is_ok_and(|saved| saved.is_valid() && saved.keychain_payload == payload)
+    }) {
+        return Ok(());
+    }
+    Err("Antigravity 另一登录位置有未备份的凭据，已中止操作，请先核对该账号的登录和备份".into())
 }
 
 /// 确保指定账号归档与当前实时快照一致（有差异时原子覆写）。
@@ -1147,6 +1172,93 @@ mod tests {
             read_archive(&store.0, &a.id).unwrap().keychain_payload,
             "first"
         );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn mac_switch_keeps_the_session_flag_in_sync_with_the_keychain() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let home = make_store("session-flag");
+        let backend = keychain::isolated_backend(&home.0);
+        let flag = home.0.join(".gemini/antigravity-unified-session");
+        let store = store_dir(&home.0);
+        let binding = ClashFastNodeBinding::default();
+        let mut legacy = snapshot("u-old", "old@example.test", "old");
+        legacy.keychain_account = keychain::KEYCHAIN_ACCOUNT_LEGACY.into();
+        let unified = snapshot("u-new", "new@example.test", "new");
+        backend.write_live(&legacy).unwrap();
+        let old = capture_current_with_backend(&store, &backend, "Old", &binding).unwrap();
+        backend.write_live(&unified).unwrap();
+        let new = capture_current_with_backend(&store, &backend, "New", &binding).unwrap();
+
+        for _ in 0..2 {
+            switch_with_backend(&store, &backend, &old.id).unwrap();
+            assert!(!flag.exists());
+            assert_eq!(backend.read_live().unwrap().as_ref(), Some(&legacy));
+            assert!(backend.inactive_payload().unwrap().is_none());
+            switch_with_backend(&store, &backend, &new.id).unwrap();
+            let meta = fs::metadata(&flag).unwrap();
+            assert_eq!(meta.len(), 0);
+            assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+            assert_eq!(backend.read_live().unwrap().as_ref(), Some(&unified));
+            assert!(backend.inactive_payload().unwrap().is_none());
+        }
+
+        // 切换后若元数据保存失败，回滚也必须恢复原标记和登录。
+        backend.write_live(&legacy).unwrap();
+        let error = rollback_live(&backend, Some(&unified), "failed".into());
+        assert_eq!(error, "failed");
+        assert!(flag.is_file());
+        assert_eq!(backend.read_live().unwrap(), Some(unified));
+        begin_add_with_backend(&store, &backend, "Third", "", &binding).unwrap();
+        assert!(!flag.exists());
+        assert!(backend.read_live().unwrap().is_none());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn mac_stale_flag_does_not_fake_a_login_or_lose_unarchived_credentials() {
+        let home = make_store("stale-flag");
+        let backend = keychain::isolated_backend(&home.0);
+        let flag = home.0.join(".gemini/antigravity-unified-session");
+        let store = store_dir(&home.0);
+        let binding = ClashFastNodeBinding::default();
+        let mut legacy = snapshot("u-old", "old@example.test", "old");
+        legacy.keychain_account = keychain::KEYCHAIN_ACCOUNT_LEGACY.into();
+        backend.write_live(&legacy).unwrap();
+        let old = capture_current_with_backend(&store, &backend, "Old", &binding).unwrap();
+
+        // 复现旧版 TokBar 留下统一标记、钥匙串只剩旧账号的状态。
+        atomic_write_private(&flag, b"").unwrap();
+        assert!(state_with_backend(&store, &backend)
+            .unwrap()
+            .live_account_id
+            .is_empty());
+        assert!(!refresh_live_archive_with_backend(&store, &backend));
+        assert!(switch_with_backend(&store, &backend, &old.id).unwrap().1);
+        assert!(!flag.exists());
+        assert_eq!(backend.read_live().unwrap(), Some(legacy.clone()));
+
+        legacy.keychain_payload = "unarchived".into();
+        backend.write_live(&legacy).unwrap();
+        atomic_write_private(&flag, b"").unwrap();
+        assert!(switch_with_backend(&store, &backend, &old.id).is_err());
+        assert!(begin_add_with_backend(&store, &backend, "New", "", &binding).is_err());
+        assert_eq!(
+            backend.inactive_payload().unwrap().as_deref(),
+            Some("unarchived")
+        );
+        assert_eq!(
+            read_archive(&store, &old.id).unwrap().keychain_payload,
+            "old"
+        );
+
+        fs::write(&flag, b"unexpected").unwrap();
+        assert!(switch_with_backend(&store, &backend, &old.id).is_err());
+        assert_eq!(fs::read(&flag).unwrap(), b"unexpected");
+        fs::remove_file(&flag).unwrap();
+        assert_eq!(backend.read_live().unwrap(), Some(legacy));
     }
 
     #[test]

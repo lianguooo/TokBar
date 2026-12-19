@@ -1,6 +1,6 @@
 //! Antigravity 桌面版凭据后端：封装 macOS Keychain（`service="gemini"`, 兼容
 //! `account="antigravity-unified"` 与旧版 `account="antigravity"` 双槽位）
-//! 与 `~/Library/Application Support/Antigravity/` 下的身份关联文件读写。
+//! 与 `~/.gemini/` 下的统一登录标记、`Application Support/Antigravity/` 下的身份文件读写。
 
 use std::fs;
 use std::io::Write;
@@ -18,6 +18,7 @@ const KEYCHAIN_SERVICE: &str = "gemini";
 pub(crate) const KEYCHAIN_ACCOUNT_UNIFIED: &str = "antigravity-unified";
 pub(crate) const KEYCHAIN_ACCOUNT_LEGACY: &str = "antigravity";
 const KEYCHAIN_ACCOUNTS: [&str; 2] = [KEYCHAIN_ACCOUNT_UNIFIED, KEYCHAIN_ACCOUNT_LEGACY];
+const UNIFIED_SESSION_FILE: &str = "antigravity-unified-session";
 
 /// `~/Library/Application Support/Antigravity/` 下与登录态关联的文件与键名。
 const SCOPE_FILE: &str = "credential-user-scope";
@@ -66,16 +67,48 @@ pub(crate) fn target_keychain_account(raw: &str) -> Result<&'static str, String>
 pub trait CredentialBackend {
     /// 读取当前实时登录快照；未登录时返回 `Ok(None)`。
     fn read_live(&self) -> Result<Option<LiveSnapshot>, String>;
+    /// 旧版切换可能遗留未被客户端选中的凭据，写入前须确认已有备份。
+    fn inactive_payload(&self) -> Result<Option<String>, String> {
+        Ok(None)
+    }
     /// 将指定快照原子写入当前实时登录存储，并回读校验写入完整性。
     fn write_live(&self, snapshot: &LiveSnapshot) -> Result<(), String>;
     /// 清空当前实时登录态（用于登出后添加新账号）。
     fn clear_live(&self) -> Result<(), String>;
 }
 
-/// macOS 真实后端：通过系统 `/usr/bin/security` 操作 Keychain，并同步 `Application Support/Antigravity` 文件。
+/// 将系统钥匙串与选槽逻辑隔离，测试可在临时目录完整运行文件读写及回滚。
+#[cfg(target_os = "macos")]
+trait Keychain {
+    fn read(&self, account: &str) -> Result<Option<String>, String>;
+    fn write(&self, account: &str, payload: &str) -> Result<(), String>;
+    fn delete(&self, account: &str) -> Result<(), String>;
+}
+
+#[cfg(target_os = "macos")]
+struct SystemKeychain;
+
+#[cfg(target_os = "macos")]
+impl Keychain for SystemKeychain {
+    fn read(&self, account: &str) -> Result<Option<String>, String> {
+        read_keychain_payload(account)
+    }
+
+    fn write(&self, account: &str, payload: &str) -> Result<(), String> {
+        write_keychain_payload(account, payload)
+    }
+
+    fn delete(&self, account: &str) -> Result<(), String> {
+        delete_keychain_payload(account)
+    }
+}
+
+/// macOS 真实后端：同步系统钥匙串、统一登录标记与桌面端身份文件。
 #[cfg(target_os = "macos")]
 pub struct MacAntigravityBackend {
     app_support_dir: PathBuf,
+    unified_session: PathBuf,
+    keychain: Box<dyn Keychain>,
 }
 
 #[cfg(target_os = "macos")]
@@ -83,12 +116,62 @@ impl MacAntigravityBackend {
     /// 构造默认 macOS Antigravity 桌面版凭据后端。
     pub fn new() -> Result<Self, String> {
         let home = dirs::home_dir().ok_or("无法解析用户主目录")?;
-        Ok(Self {
+        Ok(Self::from_home(&home, Box::new(SystemKeychain)))
+    }
+
+    fn from_home(home: &Path, keychain: Box<dyn Keychain>) -> Self {
+        Self {
             app_support_dir: home
                 .join("Library")
                 .join("Application Support")
                 .join("Antigravity"),
-        })
+            unified_session: home.join(".gemini").join(UNIFIED_SESSION_FILE),
+            keychain,
+        }
+    }
+
+    /// Antigravity 2.42 按空标记文件是否存在选槽。另一槽即便有值也不是当前登录。
+    fn active_slot(&self) -> Result<&'static str, String> {
+        match fs::symlink_metadata(&self.unified_session) {
+            Ok(meta) if meta.is_file() && meta.len() == 0 => Ok(KEYCHAIN_ACCOUNT_UNIFIED),
+            Ok(_) => Err(format!(
+                "Antigravity 统一登录标记异常，已保留原文件，请检查 {}",
+                self.unified_session.display()
+            )),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(KEYCHAIN_ACCOUNT_LEGACY),
+            Err(e) => Err(format!("读取 Antigravity 统一登录标记失败: {e}")),
+        }
+    }
+
+    /// 标记只表示槽位，不存凭据。创建时禁止覆盖已有文件，回滚时同样按原槽位恢复。
+    fn select_slot(&self, slot: &str) -> Result<(), String> {
+        use std::os::unix::fs::OpenOptionsExt;
+
+        let target = target_keychain_account(slot)?;
+        if self.active_slot()? == target {
+            return Ok(());
+        }
+        if target == KEYCHAIN_ACCOUNT_UNIFIED {
+            let parent = self
+                .unified_session
+                .parent()
+                .ok_or("统一登录标记路径无效")?;
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("创建 Antigravity 登录目录失败: {e}"))?;
+            fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&self.unified_session)
+                .map_err(|e| format!("创建 Antigravity 统一登录标记失败: {e}"))?;
+        } else {
+            fs::remove_file(&self.unified_session)
+                .map_err(|e| format!("移除 Antigravity 统一登录标记失败: {e}"))?;
+        }
+        if self.active_slot()? != target {
+            return Err("Antigravity 登录标记已被其他进程修改，请刷新后重试".into());
+        }
+        Ok(())
     }
 
     /// 读取 `credential-user-scope` 文件；不存在时返回空字符串。
@@ -159,20 +242,17 @@ impl MacAntigravityBackend {
 
 #[cfg(target_os = "macos")]
 impl CredentialBackend for MacAntigravityBackend {
-    /// 按优先级读取 Keychain 凭据（先查 `antigravity-unified`，再查旧版 `antigravity`）及本地关联状态文件。
+    /// 与桌面端选取同一槽位，防止把未生效的旧凭据当成当前登录并覆盖归档。
     fn read_live(&self) -> Result<Option<LiveSnapshot>, String> {
-        let mut found = None;
-        for account in KEYCHAIN_ACCOUNTS {
-            if let Some(payload) = read_keychain_payload(account)? {
-                found = Some((account, payload));
-                break;
-            }
-        }
-        let Some((keychain_account, keychain_payload)) = found else {
+        let keychain_account = self.active_slot()?;
+        let Some(keychain_payload) = self.keychain.read(keychain_account)? else {
             return Ok(None);
         };
         let user_scope = self.read_user_scope()?;
         let (last_login_username, last_login_is_gcp_tos) = self.read_app_storage_login()?;
+        if self.active_slot()? != keychain_account {
+            return Err("读取期间 Antigravity 登录已变化，请刷新后重试".into());
+        }
         Ok(Some(LiveSnapshot {
             keychain_account: keychain_account.to_string(),
             keychain_payload,
@@ -182,17 +262,27 @@ impl CredentialBackend for MacAntigravityBackend {
         }))
     }
 
-    /// 写回 Keychain 目标槽位并删除另一槽位避免新旧凭据并存，再同步 `credential-user-scope` 与 `app_storage.json`。
+    fn inactive_payload(&self) -> Result<Option<String>, String> {
+        let inactive = if self.active_slot()? == KEYCHAIN_ACCOUNT_UNIFIED {
+            KEYCHAIN_ACCOUNT_LEGACY
+        } else {
+            KEYCHAIN_ACCOUNT_UNIFIED
+        };
+        self.keychain.read(inactive)
+    }
+
+    /// 先校验凭据并切换标记，再删除另一槽位，避免标记写入失败时丢失原登录。
     fn write_live(&self, snapshot: &LiveSnapshot) -> Result<(), String> {
         if !snapshot.is_valid() {
             return Err("Antigravity 凭据备份无效".to_string());
         }
         let target_account = target_keychain_account(&snapshot.keychain_account)?;
-        write_keychain_payload(target_account, &snapshot.keychain_payload)?;
-        // 先确保目标槽位落库校验通过，再清理另一槽位，避免写失败时破坏原有登录态。
+        self.keychain
+            .write(target_account, &snapshot.keychain_payload)?;
+        self.select_slot(target_account)?;
         for account in KEYCHAIN_ACCOUNTS {
             if account != target_account {
-                delete_keychain_payload(account)?;
+                self.keychain.delete(account)?;
             }
         }
 
@@ -214,8 +304,9 @@ impl CredentialBackend for MacAntigravityBackend {
     /// 清空 Keychain 新旧两个槽位的登录条目以及关联的身份状态键。
     fn clear_live(&self) -> Result<(), String> {
         for account in KEYCHAIN_ACCOUNTS {
-            delete_keychain_payload(account)?;
+            self.keychain.delete(account)?;
         }
+        self.select_slot(KEYCHAIN_ACCOUNT_LEGACY)?;
         self.remove_user_scope()?;
         self.write_app_storage_login("", None)?;
         Ok(())
@@ -384,6 +475,34 @@ fn encode_hex(bytes: &[u8]) -> String {
         let _ = write!(&mut out, "{byte:02x}");
     }
     out
+}
+
+/// 只替换钥匙串，使用真实的登录标记、scope、app_storage 和读写路径。
+#[cfg(all(test, target_os = "macos"))]
+pub(super) fn isolated_backend(home: &Path) -> MacAntigravityBackend {
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+
+    #[derive(Default)]
+    struct MemoryKeychain(RefCell<HashMap<String, String>>);
+
+    impl Keychain for MemoryKeychain {
+        fn read(&self, account: &str) -> Result<Option<String>, String> {
+            Ok(self.0.borrow().get(account).cloned())
+        }
+
+        fn write(&self, account: &str, payload: &str) -> Result<(), String> {
+            self.0.borrow_mut().insert(account.into(), payload.into());
+            Ok(())
+        }
+
+        fn delete(&self, account: &str) -> Result<(), String> {
+            self.0.borrow_mut().remove(account);
+            Ok(())
+        }
+    }
+
+    MacAntigravityBackend::from_home(home, Box::<MemoryKeychain>::default())
 }
 
 #[cfg(test)]
