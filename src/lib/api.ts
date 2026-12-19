@@ -172,6 +172,8 @@ export interface CodexInjectStatus {
 
 export interface FeatureFlags {
   codexSwitchEnabled: boolean;
+  /** 手动开启：Antigravity 桌面版账号切换 */
+  antigravitySwitchEnabled: boolean;
   sessionDeleteEnabled: boolean;
   /** Agents whose logs are one file per session; only these can be deleted
    *  one at a time. Comes from the backend so the list cannot drift. */
@@ -183,7 +185,40 @@ export interface FeatureFlags {
   codexInjectStatus: CodexInjectStatus;
 }
 
-export type FeatureFlagKey = "codexSwitch" | "sessionDelete" | "codexInject";
+export type FeatureFlagKey =
+  | "codexSwitch"
+  | "antigravitySwitch"
+  | "sessionDelete"
+  | "codexInject";
+
+/** 账号关联的 ClashFast 节点绑定；nodeId 为空字符串表示不指定节点。 */
+export interface ClashFastNodeBinding {
+  nodeId: string;
+  nodeName: string;
+  nodeSource: string;
+}
+
+/** ClashFast /wayline/nodesV3 返回的单个可代理节点。 */
+export interface ClashFastNode {
+  id: string;
+  name: string;
+  source: string;
+}
+
+/** ClashFast 节点目录快照。 */
+export interface ClashFastCatalog {
+  ready: boolean;
+  revision: string;
+  nodes: ClashFastNode[];
+  error: string;
+}
+
+/** 空 ClashFast 节点绑定常量。 */
+export const EMPTY_CLASHFAST_NODE: ClashFastNodeBinding = {
+  nodeId: "",
+  nodeName: "",
+  nodeSource: "",
+};
 
 export interface CodexProbeState {
   enabled: boolean;
@@ -205,6 +240,33 @@ export interface CodexAccount {
   name: string;
   /** Model written to config.toml when this account is selected. */
   model: string;
+  /** 可选绑定的 ClashFast 节点 */
+  clashfastNode?: ClashFastNodeBinding;
+}
+
+/** Antigravity 账号元数据 */
+export interface AntigravityAccount {
+  id: string;
+  name: string;
+  /** 可选绑定的 ClashFast 节点 */
+  clashfastNode?: ClashFastNodeBinding;
+}
+
+/** Antigravity 账号切换面板完整状态 */
+export interface AntigravitySwitchState {
+  accounts: AntigravityAccount[];
+  liveAccountId: string;
+  currentAccountId: string;
+  pendingAccount: AntigravityAccount | null;
+  requiresCurrentAccountName: boolean;
+  capturedAccount: AntigravityAccount | null;
+}
+
+/** Antigravity 账号操作返回结果 */
+export interface AntigravitySwitchResult {
+  state: AntigravitySwitchState;
+  changed: boolean;
+  message: string;
 }
 
 export interface CodexProvider {
@@ -319,6 +381,9 @@ export const api = {
   setFeatureFlag: (flag: FeatureFlagKey, enabled: boolean) =>
     call<FeatureFlags>("set_feature_flag", { flag, enabled }),
 
+  /** 拉取运行中 ClashFast 内核的所有可代理节点列表 */
+  clashfastNodes: () => call<ClashFastCatalog>("clashfast_nodes"),
+
   codexSwitchState: () => call<CodexSwitchState>("codex_switch_state"),
   codexSwitchSelect: (kind: "account" | "provider", id: string) =>
     call<CodexSwitchResult>("codex_switch_select", { kind, id }),
@@ -344,19 +409,59 @@ export const api = {
     call<CodexProbeState>("codex_account_probe", { id, action, enabled }),
   /** Copy account archives across from CodexPlusPlus. */
   codexImportAccounts: () => call<CodexSwitchResult>("codex_import_accounts"),
-  /** Adopt the current login without signing out. */
-  codexAccountCapture: (name: string, model: string) =>
-    call<CodexSwitchResult>("codex_account_capture", { name, model }),
-  /** Signs the current account out; the caller must confirm first. */
+  /** 收录当前 Codex 登录账号（不退出，支持可选 ClashFast 节点） */
+  codexAccountCapture: (
+    name: string,
+    model: string,
+    clashfastNode?: ClashFastNodeBinding,
+  ) =>
+    call<CodexSwitchResult>("codex_account_capture", {
+      name,
+      model,
+      clashfastNode,
+    }),
+  /** 添加新 Codex 账号（支持可选 ClashFast 节点） */
   codexAccountAdd: (p: {
     name: string;
     currentAccountName: string;
     model: string;
+    clashfastNode?: ClashFastNodeBinding;
   }) => call<CodexSwitchResult>("codex_account_add", { ...p }),
-  codexAccountUpdate: (p: { id: string; name: string; model: string }) =>
-    call<CodexSwitchResult>("codex_account_update", { ...p }),
+  /** 修改 Codex 账号名称、模型与可选 ClashFast 节点 */
+  codexAccountUpdate: (p: {
+    id: string;
+    name: string;
+    model: string;
+    clashfastNode?: ClashFastNodeBinding;
+  }) => call<CodexSwitchResult>("codex_account_update", { ...p }),
   codexAccountDelete: (id: string) =>
     call<CodexSwitchResult>("codex_account_delete", { id }),
+
+  /** Antigravity 账号切换接口 */
+  antigravitySwitchState: () =>
+    call<AntigravitySwitchState>("antigravity_switch_state"),
+  antigravitySwitchSelect: (id: string) =>
+    call<AntigravitySwitchResult>("antigravity_switch_select", { id }),
+  antigravityAccountCapture: (
+    name: string,
+    clashfastNode?: ClashFastNodeBinding,
+  ) =>
+    call<AntigravitySwitchResult>("antigravity_account_capture", {
+      name,
+      clashfastNode,
+    }),
+  antigravityAccountAdd: (p: {
+    name: string;
+    currentAccountName: string;
+    clashfastNode?: ClashFastNodeBinding;
+  }) => call<AntigravitySwitchResult>("antigravity_account_add", { ...p }),
+  antigravityAccountUpdate: (p: {
+    id: string;
+    name: string;
+    clashfastNode?: ClashFastNodeBinding;
+  }) => call<AntigravitySwitchResult>("antigravity_account_update", { ...p }),
+  antigravityAccountDelete: (id: string) =>
+    call<AntigravitySwitchResult>("antigravity_account_delete", { id }),
 
   setCodexAppPath: (path: string) =>
     call<FeatureFlags>("set_codex_app_path", { path }),

@@ -1,5 +1,8 @@
 pub mod adapters;
 pub mod aggregate;
+pub mod antigravity_switch;
+pub mod app_control;
+pub mod clashfast;
 pub mod codex_inject;
 pub mod codex_switch;
 pub mod cost;
@@ -7,11 +10,12 @@ pub mod db;
 pub mod pricing;
 pub mod retention;
 pub mod session_delete;
+pub mod switch_util;
 pub mod types;
 
 use std::collections::HashSet;
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
@@ -44,6 +48,8 @@ struct Settings {
     /// Codex providers and accounts. Off by default -- TokBar is a read-only
     /// dashboard until the user says otherwise.
     codex_switch_enabled: bool,
+    /// 手动开启：在高级页管理 Antigravity 桌面版账号切换与可选 ClashFast 节点绑定，默认关闭。
+    antigravity_switch_enabled: bool,
     /// Opt-in: delete a single session's source log from the sessions table.
     /// Off by default; this removes files outside TokBar's own data dir.
     session_delete_enabled: bool,
@@ -60,6 +66,7 @@ impl Default for Settings {
         Self {
             tray_mode: "cost".to_string(),
             codex_switch_enabled: false,
+            antigravity_switch_enabled: false,
             session_delete_enabled: false,
             codex_inject_enabled: false,
             codex_app_path: String::new(),
@@ -72,6 +79,7 @@ impl Default for Settings {
 #[serde(rename_all = "camelCase")]
 struct FeatureFlags {
     codex_switch_enabled: bool,
+    antigravity_switch_enabled: bool,
     session_delete_enabled: bool,
     /// Agents whose logs are one file per session, so a single session can be
     /// removed. Sent along so the UI does not have to duplicate the list.
@@ -92,6 +100,8 @@ struct AppState {
     scan_lock: Mutex<()>,
     /// Running CDP injection into Codex, when the opt-in is on.
     inject: Mutex<Option<codex_inject::Supervisor>>,
+    /// ClashFast 本地节点发现与按应用隔离的固定端口代理中转管理器。
+    clashfast: Arc<clashfast::ProxyRelayManager>,
 }
 
 fn settings_path(cache_dir: &PathBuf) -> PathBuf {
@@ -280,6 +290,7 @@ fn set_feature_flag(
         let mut settings = state.settings.lock().map_err(|e| e.to_string())?;
         match flag.as_str() {
             "codexSwitch" => settings.codex_switch_enabled = enabled,
+            "antigravitySwitch" => settings.antigravity_switch_enabled = enabled,
             "sessionDelete" => {
                 settings.session_delete_enabled = enabled;
                 // The in-Codex button is a strictly stronger permission; it
@@ -292,6 +303,15 @@ fn set_feature_flag(
             other => return Err(format!("unknown feature flag: {other}")),
         }
         save_settings(&state.cache_dir, &settings);
+    }
+    if matches!(flag.as_str(), "codexSwitch" | "antigravitySwitch") {
+        let handle = app.clone();
+        let target = if flag == "codexSwitch" {
+            clashfast::ProxyTarget::Codex
+        } else {
+            clashfast::ProxyTarget::Antigravity
+        };
+        std::thread::spawn(move || sync_relay(&handle.state::<AppState>(), target));
     }
     if matches!(flag.as_str(), "sessionDelete" | "codexInject") {
         // Switching the feature on is an explicit request to get Codex ready;
@@ -312,18 +332,24 @@ fn read_flags(state: &tauri::State<AppState>) -> FeatureFlags {
         .map(|agent| agent.to_string())
         .collect();
     let settings = state.settings.lock().ok();
-    let (codex_switch_enabled, session_delete_enabled, codex_inject_enabled, codex_app_path) =
-        settings
-            .as_ref()
-            .map(|s| {
-                (
-                    s.codex_switch_enabled,
-                    s.session_delete_enabled,
-                    s.codex_inject_enabled,
-                    s.codex_app_path.clone(),
-                )
-            })
-            .unwrap_or((false, false, false, String::new()));
+    let (
+        codex_switch_enabled,
+        antigravity_switch_enabled,
+        session_delete_enabled,
+        codex_inject_enabled,
+        codex_app_path,
+    ) = settings
+        .as_ref()
+        .map(|s| {
+            (
+                s.codex_switch_enabled,
+                s.antigravity_switch_enabled,
+                s.session_delete_enabled,
+                s.codex_inject_enabled,
+                s.codex_app_path.clone(),
+            )
+        })
+        .unwrap_or((false, false, false, false, String::new()));
     drop(settings);
     let mut codex_inject_status = state
         .inject
@@ -341,6 +367,7 @@ fn read_flags(state: &tauri::State<AppState>) -> FeatureFlags {
     }
     FeatureFlags {
         codex_switch_enabled,
+        antigravity_switch_enabled,
         session_delete_enabled,
         session_delete_agents: agents,
         codex_inject_enabled,
@@ -355,6 +382,7 @@ fn require_flag(state: &tauri::State<AppState>, flag: &str) -> Result<(), String
     let flags = read_flags(state);
     let enabled = match flag {
         "codexSwitch" => flags.codex_switch_enabled,
+        "antigravitySwitch" => flags.antigravity_switch_enabled,
         "sessionDelete" => flags.session_delete_enabled,
         _ => false,
     };
@@ -363,6 +391,39 @@ fn require_flag(state: &tauri::State<AppState>, flag: &str) -> Result<(), String
     } else {
         Err(format!("feature \"{flag}\" is disabled in settings"))
     }
+}
+
+/// 组装 Codex 切换所需的运行参数快照（避免在阻塞任务中长时间持有 `settings` 锁）。
+fn codex_runtime_args(state: &tauri::State<AppState>) -> (String, Option<u16>) {
+    state
+        .settings
+        .lock()
+        .map(|s| {
+            let debug_port = if s.session_delete_enabled && s.codex_inject_enabled {
+                Some(codex_inject::DEFAULT_DEBUG_PORT)
+            } else {
+                None
+            };
+            (s.codex_app_path.clone(), debug_port)
+        })
+        .unwrap_or((String::new(), None))
+}
+
+// --- ClashFast 本地节点目录查询 ------------------------------------------
+
+/// 读取运行中 ClashFast 内核的所有可代理节点列表（Codex 或 Antigravity 任一开启时可调用）。
+#[tauri::command]
+async fn clashfast_nodes(
+    state: tauri::State<'_, AppState>,
+) -> Result<clashfast::ClashFastCatalog, String> {
+    let flags = read_flags(&state);
+    if !flags.codex_switch_enabled && !flags.antigravity_switch_enabled {
+        return Err("账号切换功能未开启".to_string());
+    }
+    let clashfast = Arc::clone(&state.clashfast);
+    tauri::async_runtime::spawn_blocking(move || clashfast.list_nodes())
+        .await
+        .map_err(|e| e.to_string())
 }
 
 // --- Codex account / provider switch (opt-in) ---------------------------
@@ -387,118 +448,348 @@ async fn codex_account_probe(
 ) -> Result<codex_switch::probe::ProbeState, String> {
     require_flag(&state, "codexSwitch")?;
     let cache = state.cache_dir.clone();
-    tauri::async_runtime::spawn_blocking(move || codex_switch::probe::action(&cache, &id, &action, enabled))
+    tauri::async_runtime::spawn_blocking(move || {
+        codex_switch::probe::action(&cache, &id, &action, enabled)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// 异步读取 Codex 账号与供应商切换状态，避免文件 I/O 阻塞主命令线程。
+#[tauri::command]
+async fn codex_switch_state(
+    state: tauri::State<'_, AppState>,
+) -> Result<codex_switch::QuickSwitchState, String> {
+    require_flag(&state, "codexSwitch")?;
+    let cache = state.cache_dir.clone();
+    let manager = Arc::clone(&state.clashfast);
+    tauri::async_runtime::spawn_blocking(move || codex_switch::state(&cache, &manager))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+/// 异步切换 Codex 账号或供应商，并自动联动 ClashFast 中转与桌面端重启。
+#[tauri::command]
+async fn codex_switch_select(
+    state: tauri::State<'_, AppState>,
+    kind: String,
+    id: String,
+) -> Result<codex_switch::SwitchResult, String> {
+    require_flag(&state, "codexSwitch")?;
+    let cache = state.cache_dir.clone();
+    let clashfast = Arc::clone(&state.clashfast);
+    let (codex_app_path, preserve_debug_port) = codex_runtime_args(&state);
+    tauri::async_runtime::spawn_blocking(move || {
+        let runtime = codex_switch::RuntimeContext {
+            clashfast: clashfast.as_ref(),
+            codex_app_path: &codex_app_path,
+            preserve_debug_port,
+        };
+        codex_switch::select(&cache, &kind, &id, &runtime)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// 异步切回 Codex 官方 ChatGPT 模式。
+#[tauri::command]
+async fn codex_switch_official(
+    state: tauri::State<'_, AppState>,
+) -> Result<codex_switch::SwitchResult, String> {
+    require_flag(&state, "codexSwitch")?;
+    let cache = state.cache_dir.clone();
+    let clashfast = Arc::clone(&state.clashfast);
+    let (codex_app_path, preserve_debug_port) = codex_runtime_args(&state);
+    tauri::async_runtime::spawn_blocking(move || {
+        let runtime = codex_switch::RuntimeContext {
+            clashfast: clashfast.as_ref(),
+            codex_app_path: &codex_app_path,
+            preserve_debug_port,
+        };
+        codex_switch::select_official(&cache, &runtime)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn codex_provider_create(
+    state: tauri::State<'_, AppState>,
+    name: String,
+    base_url: String,
+    bearer_token: String,
+    model: String,
+) -> Result<codex_switch::SwitchResult, String> {
+    require_flag(&state, "codexSwitch")?;
+    let cache = state.cache_dir.clone();
+    let clashfast = Arc::clone(&state.clashfast);
+    let (codex_app_path, preserve_debug_port) = codex_runtime_args(&state);
+    tauri::async_runtime::spawn_blocking(move || {
+        let runtime = codex_switch::RuntimeContext {
+            clashfast: &clashfast,
+            codex_app_path: &codex_app_path,
+            preserve_debug_port,
+        };
+        codex_switch::create_provider(&cache, &name, &base_url, &bearer_token, &model, &runtime)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn codex_provider_update(
+    state: tauri::State<'_, AppState>,
+    id: String,
+    name: String,
+    base_url: String,
+    bearer_token: String,
+    model: String,
+) -> Result<codex_switch::SwitchResult, String> {
+    require_flag(&state, "codexSwitch")?;
+    let cache = state.cache_dir.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        codex_switch::update_provider(&cache, &id, &name, &base_url, &bearer_token, &model)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn codex_provider_delete(
+    state: tauri::State<'_, AppState>,
+    id: String,
+) -> Result<codex_switch::SwitchResult, String> {
+    require_flag(&state, "codexSwitch")?;
+    let cache = state.cache_dir.clone();
+    tauri::async_runtime::spawn_blocking(move || codex_switch::delete_provider(&cache, &id))
         .await
         .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-fn codex_switch_state(
-    state: tauri::State<AppState>,
-) -> Result<codex_switch::QuickSwitchState, String> {
-    require_flag(&state, "codexSwitch")?;
-    codex_switch::state(&state.cache_dir)
-}
-
-#[tauri::command]
-fn codex_switch_select(
-    state: tauri::State<AppState>,
-    kind: String,
-    id: String,
+async fn codex_import_accounts(
+    state: tauri::State<'_, AppState>,
 ) -> Result<codex_switch::SwitchResult, String> {
     require_flag(&state, "codexSwitch")?;
-    codex_switch::select(&state.cache_dir, &kind, &id)
+    let cache = state.cache_dir.clone();
+    tauri::async_runtime::spawn_blocking(move || codex_switch::import_accounts(&cache))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
+/// 异步收录当前已登录 Codex 账号（支持绑定可选 ClashFast 节点）。
 #[tauri::command]
-fn codex_switch_official(
-    state: tauri::State<AppState>,
-) -> Result<codex_switch::SwitchResult, String> {
-    require_flag(&state, "codexSwitch")?;
-    codex_switch::select_official(&state.cache_dir)
-}
-
-#[tauri::command]
-fn codex_provider_create(
-    state: tauri::State<AppState>,
-    name: String,
-    base_url: String,
-    bearer_token: String,
-    model: String,
-) -> Result<codex_switch::SwitchResult, String> {
-    require_flag(&state, "codexSwitch")?;
-    codex_switch::create_provider(&state.cache_dir, &name, &base_url, &bearer_token, &model)
-}
-
-#[tauri::command]
-fn codex_provider_update(
-    state: tauri::State<AppState>,
-    id: String,
-    name: String,
-    base_url: String,
-    bearer_token: String,
-    model: String,
-) -> Result<codex_switch::SwitchResult, String> {
-    require_flag(&state, "codexSwitch")?;
-    codex_switch::update_provider(&state.cache_dir, &id, &name, &base_url, &bearer_token, &model)
-}
-
-#[tauri::command]
-fn codex_provider_delete(
-    state: tauri::State<AppState>,
-    id: String,
-) -> Result<codex_switch::SwitchResult, String> {
-    require_flag(&state, "codexSwitch")?;
-    codex_switch::delete_provider(&state.cache_dir, &id)
-}
-
-#[tauri::command]
-fn codex_import_accounts(
-    state: tauri::State<AppState>,
-) -> Result<codex_switch::SwitchResult, String> {
-    require_flag(&state, "codexSwitch")?;
-    codex_switch::import_accounts(&state.cache_dir)
-}
-
-#[tauri::command]
-fn codex_account_capture(
-    state: tauri::State<AppState>,
+async fn codex_account_capture(
+    state: tauri::State<'_, AppState>,
     name: String,
     model: String,
+    clashfast_node: Option<switch_util::ClashFastNodeBinding>,
 ) -> Result<codex_switch::SwitchResult, String> {
     require_flag(&state, "codexSwitch")?;
-    codex_switch::capture_account(&state.cache_dir, &name, &model)
+    let cache = state.cache_dir.clone();
+    let clashfast = Arc::clone(&state.clashfast);
+    let (codex_app_path, preserve_debug_port) = codex_runtime_args(&state);
+    let node = clashfast_node.unwrap_or_default();
+    tauri::async_runtime::spawn_blocking(move || {
+        let runtime = codex_switch::RuntimeContext {
+            clashfast: clashfast.as_ref(),
+            codex_app_path: &codex_app_path,
+            preserve_debug_port,
+        };
+        codex_switch::capture_account(&cache, &name, &model, &node, &runtime)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
+/// 异步开始添加新 Codex 账号（支持未登录态及可选 ClashFast 节点）。
 #[tauri::command]
-fn codex_account_add(
-    state: tauri::State<AppState>,
+async fn codex_account_add(
+    state: tauri::State<'_, AppState>,
     name: String,
     current_account_name: String,
     model: String,
+    clashfast_node: Option<switch_util::ClashFastNodeBinding>,
 ) -> Result<codex_switch::SwitchResult, String> {
     require_flag(&state, "codexSwitch")?;
-    codex_switch::begin_add_account(&state.cache_dir, &name, &current_account_name, &model)
+    let cache = state.cache_dir.clone();
+    let clashfast = Arc::clone(&state.clashfast);
+    let (codex_app_path, preserve_debug_port) = codex_runtime_args(&state);
+    let node = clashfast_node.unwrap_or_default();
+    tauri::async_runtime::spawn_blocking(move || {
+        let runtime = codex_switch::RuntimeContext {
+            clashfast: clashfast.as_ref(),
+            codex_app_path: &codex_app_path,
+            preserve_debug_port,
+        };
+        codex_switch::begin_add_account(
+            &cache,
+            &name,
+            &current_account_name,
+            &model,
+            &node,
+            &runtime,
+        )
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
+/// 异步修改 Codex 账号名称、模型与可选 ClashFast 节点。
 #[tauri::command]
-fn codex_account_update(
-    state: tauri::State<AppState>,
+async fn codex_account_update(
+    state: tauri::State<'_, AppState>,
     id: String,
     name: String,
     model: String,
+    clashfast_node: Option<switch_util::ClashFastNodeBinding>,
 ) -> Result<codex_switch::SwitchResult, String> {
     require_flag(&state, "codexSwitch")?;
-    codex_switch::update_account(&state.cache_dir, &id, &name, &model)
+    let cache = state.cache_dir.clone();
+    let clashfast = Arc::clone(&state.clashfast);
+    let (codex_app_path, preserve_debug_port) = codex_runtime_args(&state);
+    let node = clashfast_node.unwrap_or_default();
+    tauri::async_runtime::spawn_blocking(move || {
+        let runtime = codex_switch::RuntimeContext {
+            clashfast: clashfast.as_ref(),
+            codex_app_path: &codex_app_path,
+            preserve_debug_port,
+        };
+        codex_switch::update_account(&cache, &id, &name, &model, &node, &runtime)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
+/// 异步删除 Codex 非活跃账号或取消待登录占位。
 #[tauri::command]
-fn codex_account_delete(
-    state: tauri::State<AppState>,
+async fn codex_account_delete(
+    state: tauri::State<'_, AppState>,
     id: String,
 ) -> Result<codex_switch::SwitchResult, String> {
     require_flag(&state, "codexSwitch")?;
-    codex_switch::delete_account(&state.cache_dir, &id)
+    let cache = state.cache_dir.clone();
+    let clashfast = Arc::clone(&state.clashfast);
+    let (codex_app_path, preserve_debug_port) = codex_runtime_args(&state);
+    tauri::async_runtime::spawn_blocking(move || {
+        let runtime = codex_switch::RuntimeContext {
+            clashfast: &clashfast,
+            codex_app_path: &codex_app_path,
+            preserve_debug_port,
+        };
+        codex_switch::delete_account(&cache, &id, &runtime)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+// --- Antigravity 桌面版账号切换（手动开启） --------------------------------
+
+/// 读取 Antigravity 账号切换当前状态。
+#[tauri::command]
+async fn antigravity_switch_state(
+    state: tauri::State<'_, AppState>,
+) -> Result<antigravity_switch::AntigravitySwitchState, String> {
+    require_flag(&state, "antigravitySwitch")?;
+    let cache = state.cache_dir.clone();
+    let manager = Arc::clone(&state.clashfast);
+    tauri::async_runtime::spawn_blocking(move || antigravity_switch::state(&cache, &manager))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+/// 切换到指定 Antigravity 账号并联动 ClashFast 节点与桌面端重启。
+#[tauri::command]
+async fn antigravity_switch_select(
+    state: tauri::State<'_, AppState>,
+    id: String,
+) -> Result<antigravity_switch::AntigravitySwitchResult, String> {
+    require_flag(&state, "antigravitySwitch")?;
+    let cache = state.cache_dir.clone();
+    let clashfast = Arc::clone(&state.clashfast);
+    tauri::async_runtime::spawn_blocking(move || {
+        antigravity_switch::switch_account(&cache, &id, clashfast.as_ref())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// 收录当前已登录的 Antigravity 账号（支持绑定可选 ClashFast 节点）。
+#[tauri::command]
+async fn antigravity_account_capture(
+    state: tauri::State<'_, AppState>,
+    name: String,
+    clashfast_node: Option<switch_util::ClashFastNodeBinding>,
+) -> Result<antigravity_switch::AntigravitySwitchResult, String> {
+    require_flag(&state, "antigravitySwitch")?;
+    let cache = state.cache_dir.clone();
+    let clashfast = Arc::clone(&state.clashfast);
+    let node = clashfast_node.unwrap_or_default();
+    tauri::async_runtime::spawn_blocking(move || {
+        antigravity_switch::capture_account(&cache, &name, &node, clashfast.as_ref())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// 添加新 Antigravity 账号（登出当前登录并重启客户端等待新登录收录）。
+#[tauri::command]
+async fn antigravity_account_add(
+    state: tauri::State<'_, AppState>,
+    name: String,
+    current_account_name: String,
+    clashfast_node: Option<switch_util::ClashFastNodeBinding>,
+) -> Result<antigravity_switch::AntigravitySwitchResult, String> {
+    require_flag(&state, "antigravitySwitch")?;
+    let cache = state.cache_dir.clone();
+    let clashfast = Arc::clone(&state.clashfast);
+    let node = clashfast_node.unwrap_or_default();
+    tauri::async_runtime::spawn_blocking(move || {
+        antigravity_switch::begin_add_account(
+            &cache,
+            &name,
+            &current_account_name,
+            &node,
+            clashfast.as_ref(),
+        )
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// 修改 Antigravity 账号名称与可选 ClashFast 节点。
+#[tauri::command]
+async fn antigravity_account_update(
+    state: tauri::State<'_, AppState>,
+    id: String,
+    name: String,
+    clashfast_node: Option<switch_util::ClashFastNodeBinding>,
+) -> Result<antigravity_switch::AntigravitySwitchResult, String> {
+    require_flag(&state, "antigravitySwitch")?;
+    let cache = state.cache_dir.clone();
+    let clashfast = Arc::clone(&state.clashfast);
+    let node = clashfast_node.unwrap_or_default();
+    tauri::async_runtime::spawn_blocking(move || {
+        antigravity_switch::update_account(&cache, &id, &name, &node, clashfast.as_ref())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// 删除未激活的 Antigravity 账号或取消待登录占位。
+#[tauri::command]
+async fn antigravity_account_delete(
+    state: tauri::State<'_, AppState>,
+    id: String,
+) -> Result<antigravity_switch::AntigravitySwitchResult, String> {
+    require_flag(&state, "antigravitySwitch")?;
+    let cache = state.cache_dir.clone();
+    let clashfast = Arc::clone(&state.clashfast);
+    tauri::async_runtime::spawn_blocking(move || {
+        antigravity_switch::delete_account(&cache, &id, &clashfast)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 // --- Delete button inside Codex (opt-in, nested) ------------------------
@@ -543,11 +834,16 @@ fn sync_codex_inject(
     let handler: codex_inject::ActionHandler = std::sync::Arc::new(move |action, payload| {
         handle_inject_action(&handler_app, action, payload)
     });
+    let clashfast = Arc::clone(&state.clashfast);
+    let proxy_provider: codex_inject::ProxyPortProvider = Arc::new(move || {
+        clashfast.active_local_port(clashfast::ProxyTarget::Codex)
+    });
     *slot = Some(codex_inject::start(
         app_target,
         codex_inject::DEFAULT_DEBUG_PORT,
         intent,
         handler,
+        proxy_provider,
     ));
     Ok(())
 }
@@ -1033,6 +1329,59 @@ fn spawn_codex_auth_freshness(handle: tauri::AppHandle) {
     });
 }
 
+/// 后台定时保鲜当前活跃 Antigravity 账号的 Keychain 归档快照（仅同步当前已登录账号）。
+fn spawn_antigravity_auth_freshness(handle: tauri::AppHandle) {
+    const INTERVAL: std::time::Duration = std::time::Duration::from_secs(120);
+    std::thread::spawn(move || loop {
+        std::thread::sleep(INTERVAL);
+        let state: tauri::State<AppState> = handle.state();
+        let enabled = state
+            .settings
+            .lock()
+            .map(|settings| settings.antigravity_switch_enabled)
+            .unwrap_or(false);
+        if !enabled {
+            continue;
+        }
+        antigravity_switch::refresh_live_archive(&state.cache_dir);
+    });
+}
+
+/// 在账号锁内重新读取开关和当前身份，避免旧的启动恢复任务覆盖前台刚切换的节点。
+fn sync_relay(state: &AppState, target: clashfast::ProxyTarget) {
+    use clashfast::ProxyTarget;
+    let enabled = || {
+        state.settings.lock().is_ok_and(|s| match target {
+            ProxyTarget::Codex => s.codex_switch_enabled,
+            ProxyTarget::Antigravity => s.antigravity_switch_enabled,
+        })
+    };
+    let result = match target {
+        ProxyTarget::Codex => codex_switch::sync_relay(&state.cache_dir, &state.clashfast, enabled),
+        ProxyTarget::Antigravity => {
+            antigravity_switch::sync_relay(&state.cache_dir, &state.clashfast, enabled)
+        }
+    };
+    if let Err(error) = result {
+        eprintln!("{target:?} 代理恢复失败: {error}");
+    }
+}
+
+fn spawn_clashfast_heartbeat(handle: tauri::AppHandle) {
+    for target in [
+        clashfast::ProxyTarget::Codex,
+        clashfast::ProxyTarget::Antigravity,
+    ] {
+        let app = handle.clone();
+        std::thread::spawn(move || sync_relay(&app.state::<AppState>(), target));
+    }
+    std::thread::spawn(move || loop {
+        std::thread::sleep(clashfast::HEARTBEAT_INTERVAL);
+        let state: tauri::State<AppState> = handle.state();
+        state.clashfast.renew_all();
+    });
+}
+
 fn spawn_codex_account_probes(handle: tauri::AppHandle) {
     std::thread::spawn(move || loop {
         let state: tauri::State<AppState> = handle.state();
@@ -1312,10 +1661,11 @@ pub fn run() {
             app.manage(AppState {
                 conn: Mutex::new(conn),
                 pricing: Mutex::new(pricing),
-                cache_dir: data_dir,
+                cache_dir: data_dir.clone(),
                 settings: Mutex::new(settings),
                 scan_lock: Mutex::new(()),
                 inject: Mutex::new(None),
+                clashfast: Arc::new(clashfast::ProxyRelayManager::new(&data_dir)),
             });
             // Resume the injection if it was left on, so the button is there
             // without the user opening settings first.
@@ -1325,6 +1675,8 @@ pub fn run() {
             setup_tray(app)?;
             spawn_pricing_auto_refresh(app.handle().clone());
             spawn_codex_auth_freshness(app.handle().clone());
+            spawn_antigravity_auth_freshness(app.handle().clone());
+            spawn_clashfast_heartbeat(app.handle().clone());
             spawn_codex_account_probes(app.handle().clone());
             spawn_usage_watcher(app.handle().clone());
             Ok(())
@@ -1361,6 +1713,7 @@ pub fn run() {
             get_sources,
             get_feature_flags,
             set_feature_flag,
+            clashfast_nodes,
             codex_account_probe_states,
             codex_account_probe,
             codex_switch_state,
@@ -1374,6 +1727,12 @@ pub fn run() {
             codex_account_add,
             codex_account_update,
             codex_account_delete,
+            antigravity_switch_state,
+            antigravity_switch_select,
+            antigravity_account_capture,
+            antigravity_account_add,
+            antigravity_account_update,
+            antigravity_account_delete,
             preview_session_delete,
             delete_session,
             set_codex_app_path,
@@ -1396,9 +1755,11 @@ mod tests {
         let upgraded: Settings = serde_json::from_str(r#"{"trayMode":"tokens"}"#).unwrap();
 
         assert!(!fresh.codex_switch_enabled);
+        assert!(!fresh.antigravity_switch_enabled);
         assert!(!fresh.session_delete_enabled);
         assert_eq!(upgraded.tray_mode, "tokens");
         assert!(!upgraded.codex_switch_enabled);
+        assert!(!upgraded.antigravity_switch_enabled);
         assert!(!upgraded.session_delete_enabled);
     }
 

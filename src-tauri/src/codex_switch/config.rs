@@ -13,11 +13,20 @@ use std::path::{Path, PathBuf};
 use serde::Serialize;
 use toml_edit::{value, DocumentMut, Item, Table};
 
-use super::{atomic_write, new_id};
+use super::{
+    accounts::{read_optional, restore_file},
+    new_id,
+};
+use crate::switch_util::atomic_write_private;
 
 /// Sidecar that remembers the official (no-provider) top-level model while a
 /// provider is active, so switching back restores what the user had.
 const OFFICIAL_MODEL_BACKUP: &str = ".tokbar-official-model.bak";
+
+/// 返回官方顶层模型备份文件的路径，供切换回滚阶段一并做快照与恢复。
+pub(super) fn official_model_backup_path(home: &Path) -> PathBuf {
+    home.join(OFFICIAL_MODEL_BACKUP)
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -126,7 +135,9 @@ pub fn update(
         .get_mut("model_providers")
         .and_then(Item::as_table_mut)
         .ok_or("config.toml: model_providers must be a table")?;
-    let item = providers.get_mut(provider_id).ok_or("provider no longer exists")?;
+    let item = providers
+        .get_mut(provider_id)
+        .ok_or("provider no longer exists")?;
     // Both a standard table and a legacy inline table are accepted; only the
     // four fields the form owns are overwritten, extras are left alone.
     if let Some(table) = item.as_table_mut() {
@@ -281,7 +292,10 @@ fn validate_base_url(raw: &str) -> Result<(), String> {
         .strip_prefix("https://")
         .or_else(|| lower.strip_prefix("http://"))
         .ok_or("base_url must start with http:// or https://")?;
-    let authority = after_scheme.split(['/', '?', '#']).next().unwrap_or_default();
+    let authority = after_scheme
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or_default();
     let host_port = authority.rsplit('@').next().unwrap_or_default();
     let host = match host_port.strip_prefix('[') {
         Some(rest) => rest.split(']').next().unwrap_or_default(),
@@ -298,7 +312,7 @@ fn write_document(config_path: &Path, document: &DocumentMut) -> Result<(), Stri
     if !text.ends_with('\n') {
         text.push('\n');
     }
-    atomic_write(config_path, text.as_bytes())
+    atomic_write_private(config_path, text.as_bytes())
         .map_err(|e| format!("failed to write {}: {e}", config_path.display()))
 }
 
@@ -415,4 +429,23 @@ fn options(document: &DocumentMut) -> Vec<ProviderOption> {
                 .collect()
         })
         .unwrap_or_default()
+}
+
+/// 供应商切换还会改动官方模型备份。写选择记录失败时一起恢复。
+pub(super) fn with_rollback<T>(
+    home: &Path,
+    change: impl FnOnce() -> Result<T, String>,
+) -> Result<T, String> {
+    let config = home.join("config.toml");
+    let backup = official_model_backup_path(home);
+    let old_config = read_optional(&config)?;
+    let old_backup = read_optional(&backup)?;
+    change().map_err(|mut error| {
+        for (path, bytes) in [(&config, old_config), (&backup, old_backup)] {
+            if let Err(e) = restore_file(path, bytes.as_deref()) {
+                error.push_str(&format!("；{e}"));
+            }
+        }
+        error
+    })
 }

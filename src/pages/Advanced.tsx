@@ -21,6 +21,7 @@ import {
 import { useFeatureFlags } from "@/lib/features";
 import { useI18n, type I18nKey } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
+import { AntigravitySwitchPanel } from "@/components/AntigravitySwitchPanel";
 import { CodexSwitchPanel } from "@/components/CodexSwitchPanel";
 import { Badge } from "@/components/ui/badge";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
@@ -138,6 +139,21 @@ export function AdvancedPage() {
             flags.codexSwitchEnabled,
           )}
           {flags.codexSwitchEnabled && <CodexSwitchPanel />}
+        </CardContent>
+      </Card>
+
+      {/* Block 2: Antigravity 账号切换（简洁模式，不展示多余提示文案） */}
+      <Card>
+        <CardHeader className="flex-row items-center gap-2 space-y-0">
+          <RefreshCw className="h-4 w-4 text-muted-foreground" />
+          <CardTitle>{t("settings.antigravitySwitch")}</CardTitle>
+        </CardHeader>
+        <CardContent className="space-y-4">
+          <div className="flex items-center justify-between gap-3 rounded-lg border border-border p-3">
+            <div className="text-sm font-medium">{t("advanced.enable")}</div>
+            {toggle("antigravitySwitch", flags.antigravitySwitchEnabled)}
+          </div>
+          {flags.antigravitySwitchEnabled && <AntigravitySwitchPanel />}
         </CardContent>
       </Card>
 

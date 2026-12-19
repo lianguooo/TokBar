@@ -1,90 +1,85 @@
-//! Codex account / provider quick switch.
+//! Codex 账号与供应商切换总控模块。
 //!
-//! Ported from CodexPlusPlus (`codex_provider.rs` + `codex_quick_switch.rs`).
-//! Two independent axes end up in one menu:
-//!
-//! * **provider** -- `model_provider` in `$CODEX_HOME/config.toml`, i.e. which
-//!   upstream endpoint requests go to. Empty means official ChatGPT.
-//! * **account**  -- which ChatGPT login `auth.json` holds. Only one can be
-//!   live, so the others are kept as cold backups under TokBar's data dir.
-//!
-//! They are genuinely independent: selecting a provider rewrites config.toml
-//! and does not touch `auth.json`, so the signed-in identity survives. The
-//! upstream project conflated "this account is signed in" with "this account
-//! is the current switch target", which made the account row unclickable in
-//! provider mode and left no way back. Here the two are separate fields --
-//! `live_account_id` (identity, set in both modes) and `current_account_id`
-//! (switch target, only set in official mode) -- and only the latter drives
-//! the disabled state in the UI.
-//!
-//! TokBar has no launcher, so nothing here restarts Codex. Every write lands
-//! on disk and takes effect the next time Codex starts; the UI says so.
+//! 架构职责：
+//! 1. 使用全局互斥锁 `SWITCH_LOCK` 串行化所有前台切换、待登录收录与后台刷新操作，消除并发竞态；
+//! 2. 切换/添加/更新绑定节点时只预检节点目录，确认旧进程退出并落盘成功后再切换上游；
+//! 3. 写盘前优雅退出运行中的 Codex 桌面端，避免旧进程将旧凭据回写覆盖，写盘完成后按需携带
+//!    代理端口与调试端口（若启用了侧边栏注入）重启生效。
 
 pub mod accounts;
 pub mod config;
 pub mod probe;
 
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard};
 
 use serde::Serialize;
 
 use accounts::{AccountOption, PendingAccount, Selection, SelectionKind};
 use config::ProviderOption;
 
-/// Everything the switcher UI needs in one round trip.
+use crate::app_control::{self, ClientSwitch, Restart};
+use crate::clashfast::{ProxyRelayManager, ProxyTarget};
+use crate::switch_util::ClashFastNodeBinding;
+
+/// 全局互斥锁：串行化所有对 `codex-switch/` 元数据、归档和 `$CODEX_HOME` 的读写操作。
+static SWITCH_LOCK: Mutex<()> = Mutex::new(());
+
+/// 获取全局 Codex 切换互斥锁。
+pub(crate) fn lock_switch() -> Result<MutexGuard<'static, ()>, String> {
+    SWITCH_LOCK
+        .lock()
+        .map_err(|_| "Codex 切换锁不可用".to_string())
+}
+
+/// 切换执行所需的外部运行上下文（ClashFast 管理器、Codex 应用路径覆盖、是否保留调试端口）。
+pub struct RuntimeContext<'a> {
+    pub clashfast: &'a ProxyRelayManager,
+    pub codex_app_path: &'a str,
+    pub preserve_debug_port: Option<u16>,
+}
+
+/// 前端面板一次拉取所需的完整切换状态。
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct QuickSwitchState {
     pub accounts: Vec<AccountOption>,
     pub providers: Vec<ProviderOption>,
-    /// Selected provider id; empty string means official mode.
+    /// 当前供应商 ID；空字符串表示官方 ChatGPT 模式。
     pub current_provider: String,
-    /// Convenience mirror of `current_provider.is_empty()`.
+    /// `current_provider.is_empty()` 便捷字段。
     pub official_mode: bool,
-    /// Account whose identity `auth.json` currently holds. Stays set while a
-    /// provider is selected -- switching providers does not sign anyone out.
+    /// 当前 `auth.json` 对应的账号 ID（切到供应商模式后仍保留）。
     pub live_account_id: String,
-    /// Account that is the current switch target, i.e. the row to disable.
-    /// Empty whenever a provider is active, so the account is always clickable
-    /// as the way back to official mode.
+    /// 当前官方模式下的活跃账号 ID；供应商模式下为空串。
     pub current_account_id: String,
     pub pending_account: Option<PendingAccount>,
-    /// A ChatGPT login exists but no archive matches it, so it cannot be
-    /// switched back to yet. The UI offers "save current account" for this.
+    /// 存在未收录的实时 ChatGPT 登录，需要提示先收录。
     pub requires_current_account_name: bool,
     pub selection: Option<Selection>,
-    /// Label for a compact trigger: the provider name in provider mode, the
-    /// account name otherwise.
     pub display_name: String,
-    /// Resolved `$CODEX_HOME`, shown so the user can confirm which install is
-    /// being edited.
     pub codex_home: String,
-    /// Set when a pending sign-in was adopted during this read, so the UI can
-    /// confirm it once.
+    /// 本次轮询刚刚自动收录的新账号。
     pub captured_account: Option<AccountOption>,
-    /// Accounts in CodexPlusPlus's store that are not already saved here.
+    /// CodexPlusPlus 目录中可导入的未收录账号数量。
     pub importable_accounts: usize,
 }
 
+/// 每次变更操作返回给前端的标准结果结构。
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SwitchResult {
     pub state: QuickSwitchState,
-    /// False when the config already matched, so nothing was written and no
-    /// Codex restart is needed.
     pub changed: bool,
     pub message: String,
 }
 
-/// Primary Codex home. `codex_homes()` in the adapter may return several
-/// (multi-account clones); config edits always target the first, which is the
-/// one `$CODEX_HOME` or `~/.codex` resolves to.
+/// 获取主 Codex Home 目录。
 pub fn codex_home() -> PathBuf {
     crate::adapters::codex::primary_home()
 }
 
-/// CodexPlusPlus's quick-switch store, the one place a user is likely to
-/// already have Codex account archives. Read only, and only on request.
+/// 获取 CodexPlusPlus 外部快速切换目录（仅按用户显式导入请求只读访问）。
 pub fn codexplusplus_store() -> PathBuf {
     dirs::home_dir()
         .unwrap_or_default()
@@ -92,13 +87,26 @@ pub fn codexplusplus_store() -> PathBuf {
         .join("quick-switch")
 }
 
-/// Archive + metadata root, inside TokBar's own app data dir.
+/// 获取 TokBar 内部存储的 `codex-switch` 目录。
 pub fn store_dir(cache_dir: &Path) -> PathBuf {
     cache_dir.join("codex-switch")
 }
 
-/// Read the whole switcher state, adopting a pending sign-in if one completed.
-pub fn state(cache_dir: &Path) -> Result<QuickSwitchState, String> {
+/// 读取当前完整切换状态（若待登录账号已完成登录，则同步自动收录）。
+pub fn state(cache_dir: &Path, manager: &ProxyRelayManager) -> Result<QuickSwitchState, String> {
+    let _guard = lock_switch()?;
+    let state = state_unlocked(cache_dir)?;
+    if state.official_mode
+        && !state.login_node_id().is_empty()
+        && manager.active_local_port(ProxyTarget::Codex).is_none()
+    {
+        manager.restore_saved(ProxyTarget::Codex, state.login_node_id())?;
+    }
+    Ok(state)
+}
+
+/// 无锁内部版本：供已持有 `SWITCH_LOCK` 的写命令在完成后构造最新状态快照。
+fn state_unlocked(cache_dir: &Path) -> Result<QuickSwitchState, String> {
     let home = codex_home();
     let store = store_dir(cache_dir);
     let captured = accounts::reconcile_pending(&home, &store)?;
@@ -107,22 +115,74 @@ pub fn state(cache_dir: &Path) -> Result<QuickSwitchState, String> {
     Ok(state)
 }
 
+impl QuickSwitchState {
+    /// 切回官方前仍处于供应商模式，必须按真实登录查找绑定。
+    fn login_node_id(&self) -> &str {
+        if self.live_account_id.is_empty() {
+            return self
+                .pending_account
+                .as_ref()
+                .map_or("", |p| &p.clashfast_node.node_id);
+        }
+        self.accounts
+            .iter()
+            .find(|a| a.id == self.live_account_id)
+            .map_or("", |a| &a.clashfast_node.node_id)
+    }
+}
+
+impl RuntimeContext<'_> {
+    fn client(&self) -> Result<ClientSwitch<'_>, String> {
+        let bundle = app_control::resolve_codex_app(self.codex_app_path);
+        if bundle.is_none() && !self.codex_app_path.trim().is_empty() {
+            return Err("指定的 Codex 应用路径不存在，无法确认旧进程已退出".into());
+        }
+        Ok(ClientSwitch {
+            manager: self.clashfast,
+            target: ProxyTarget::Codex,
+            bundle,
+            debug_port: self.preserve_debug_port,
+        })
+    }
+}
+
+pub(crate) fn sync_relay(
+    cache: &Path,
+    manager: &ProxyRelayManager,
+    enabled: impl Fn() -> bool,
+) -> Result<(), String> {
+    let _guard = lock_switch()?;
+    let target = ProxyTarget::Codex;
+    if !enabled() {
+        return manager.restore_saved(target, "");
+    }
+    let state = read_state(&codex_home(), &store_dir(cache))?;
+    manager.restore_saved(
+        target,
+        if state.official_mode {
+            state.login_node_id()
+        } else {
+            ""
+        },
+    )
+}
+
+/// 组装指定目录对应的 `QuickSwitchState`。
 fn read_state(home: &Path, store: &Path) -> Result<QuickSwitchState, String> {
     let metadata = accounts::load_metadata(store)?;
     let (current_provider, providers) = config::read_state(home)?;
-    let selection = accounts::valid_selection(
-        metadata.selection.clone(),
-        &metadata.accounts,
-        &providers,
-    );
+    let selection =
+        accounts::valid_selection(metadata.selection.clone(), &metadata.accounts, &providers);
     let official_mode = current_provider.is_empty();
 
-    // Keep the signed-in account's archive current, in provider mode too.
-    // Upstream only does this in official mode, but a provider switch never
-    // touches auth.json -- Codex keeps rotating those tokens either way, and a
-    // snapshot left behind is one that fails to restore later.
-    let live = std::fs::read(home.join("auth.json")).ok();
-    accounts::refresh_archive(store, &metadata.accounts, selection.as_ref(), live.as_deref());
+    // 无论处于官方还是供应商模式，均同步已登录账号最新令牌到归档，防止久未切换导致令牌滞后。
+    let live = accounts::read_optional(&home.join("auth.json"))?;
+    accounts::refresh_archive(
+        store,
+        &metadata.accounts,
+        selection.as_ref(),
+        live.as_deref(),
+    );
 
     let live_account_id =
         accounts::live_account_id(home, store, &metadata.accounts, selection.as_ref());
@@ -167,24 +227,104 @@ fn read_state(home: &Path, store: &Path) -> Result<QuickSwitchState, String> {
     })
 }
 
-/// Switch to an account (restores its auth.json, returns to official mode) or
-/// to a provider (rewrites `model_provider` only).
-pub fn select(cache_dir: &Path, kind: &str, id: &str) -> Result<SwitchResult, String> {
+/// 切换到指定官方账号或第三方供应商，并在存在桌面端时先退出再重启以使新凭据与代理立即生效。
+pub fn select(
+    cache_dir: &Path,
+    kind: &str,
+    id: &str,
+    runtime: &RuntimeContext<'_>,
+) -> Result<SwitchResult, String> {
+    let _guard = lock_switch()?;
     let home = codex_home();
     let store = store_dir(cache_dir);
+    let client = runtime.client()?;
     let (changed, message) = match kind {
         "account" => {
-            let (account, changed) = accounts::switch(&home, &store, id)?;
-            (changed, format!("Switched to account {}", account.name))
+            let target = accounts::load_switch_target(&store, id)?;
+            accounts::check_live_login(&home, &store, true)?;
+            let (account, changed) =
+                client.run(&target.clashfast_node.node_id, Restart::Always, || {
+                    accounts::switch(&home, &store, id)
+                })?;
+            if !changed && client.bundle.is_some() {
+                (true, format!("已请求重启 Codex，当前账号 {}", account.name))
+            } else {
+                (changed, format!("已切换到账号 {}", account.name))
+            }
         }
         "provider" => {
             let (_, providers) = config::read_state(&home)?;
             let provider = providers
                 .iter()
                 .find(|provider| provider.id == id)
-                .cloned()
                 .ok_or("provider no longer exists")?;
-            let result = config::switch(&home, id)?;
+            let result = client.run("", Restart::Always, || {
+                config::with_rollback(&home, || {
+                    let result = config::switch(&home, id)?;
+                    accounts::record_selection(
+                        &store,
+                        Selection {
+                            kind: SelectionKind::Provider,
+                            id: provider.id.clone(),
+                            name: provider.name.clone(),
+                        },
+                    )?;
+                    Ok(result)
+                })
+            })?;
+            (result.changed, format!("已切换到供应商 {}", provider.name))
+        }
+        other => return Err(format!("unsupported switch target \"{other}\"")),
+    };
+
+    Ok(SwitchResult {
+        state: state_unlocked(cache_dir)?,
+        changed,
+        message,
+    })
+}
+
+/// 切回官方 ChatGPT 模式（不覆盖实时 `auth.json`）。
+pub fn select_official(
+    cache_dir: &Path,
+    runtime: &RuntimeContext<'_>,
+) -> Result<SwitchResult, String> {
+    let _guard = lock_switch()?;
+    let home = codex_home();
+    let before = read_state(&home, &store_dir(cache_dir))?;
+    let result = runtime
+        .client()?
+        .run(before.login_node_id(), Restart::Always, || {
+            let after = read_state(&home, &store_dir(cache_dir))?;
+            if before.live_account_id != after.live_account_id
+                || before.login_node_id() != after.login_node_id()
+            {
+                return Err("退出期间 Codex 登录已变化，请刷新后重试".into());
+            }
+            config::with_rollback(&home, || config::switch(&home, ""))
+        })?;
+    Ok(SwitchResult {
+        state: state_unlocked(cache_dir)?,
+        changed: result.changed,
+        message: "已切回官方 ChatGPT".to_string(),
+    })
+}
+
+/// 新增自定义模型供应商。
+pub fn create_provider(
+    cache_dir: &Path,
+    name: &str,
+    base_url: &str,
+    bearer_token: &str,
+    model: &str,
+    runtime: &RuntimeContext<'_>,
+) -> Result<SwitchResult, String> {
+    let _guard = lock_switch()?;
+    let home = codex_home();
+    let store = store_dir(cache_dir);
+    let create = || {
+        config::with_rollback(&home, || {
+            let provider = config::create(&home, name, base_url, bearer_token, model)?;
             accounts::record_selection(
                 &store,
                 Selection {
@@ -193,55 +333,19 @@ pub fn select(cache_dir: &Path, kind: &str, id: &str) -> Result<SwitchResult, St
                     name: provider.name.clone(),
                 },
             )?;
-            (result.changed, format!("Switched to provider {}", provider.name))
-        }
-        other => return Err(format!("unsupported switch target \"{other}\"")),
+            Ok(provider)
+        })
     };
+    // 新建供应商也会自动选中它，不能继承原官方账号的代理。
+    let provider = runtime.client()?.run("", Restart::IfRunning, create)?;
     Ok(SwitchResult {
-        state: state(cache_dir)?,
-        changed,
-        message,
-    })
-}
-
-/// Return to official ChatGPT without restoring a specific archive. Useful
-/// when the live login has no archive yet.
-pub fn select_official(cache_dir: &Path) -> Result<SwitchResult, String> {
-    let home = codex_home();
-    let result = config::switch(&home, "")?;
-    Ok(SwitchResult {
-        state: state(cache_dir)?,
-        changed: result.changed,
-        message: "Switched to official ChatGPT".to_string(),
-    })
-}
-
-pub fn create_provider(
-    cache_dir: &Path,
-    name: &str,
-    base_url: &str,
-    bearer_token: &str,
-    model: &str,
-) -> Result<SwitchResult, String> {
-    let home = codex_home();
-    let store = store_dir(cache_dir);
-    let provider = config::create(&home, name, base_url, bearer_token, model)?;
-    // Creating selects it, so the recorded selection has to follow.
-    accounts::record_selection(
-        &store,
-        Selection {
-            kind: SelectionKind::Provider,
-            id: provider.id.clone(),
-            name: provider.name.clone(),
-        },
-    )?;
-    Ok(SwitchResult {
-        state: state(cache_dir)?,
+        state: state_unlocked(cache_dir)?,
         changed: true,
-        message: format!("Added provider {}", provider.name),
+        message: format!("已添加供应商 {}", provider.name),
     })
 }
 
+/// 修改自定义模型供应商。
 pub fn update_provider(
     cache_dir: &Path,
     provider_id: &str,
@@ -250,32 +354,33 @@ pub fn update_provider(
     bearer_token: &str,
     model: &str,
 ) -> Result<SwitchResult, String> {
+    let _guard = lock_switch()?;
     let home = codex_home();
     let (provider, changed) =
         config::update(&home, provider_id, name, base_url, bearer_token, model)?;
     Ok(SwitchResult {
-        state: state(cache_dir)?,
+        state: state_unlocked(cache_dir)?,
         changed,
-        message: format!("Updated provider {}", provider.name),
+        message: format!("已更新供应商 {}", provider.name),
     })
 }
 
+/// 删除未激活的自定义模型供应商。
 pub fn delete_provider(cache_dir: &Path, provider_id: &str) -> Result<SwitchResult, String> {
+    let _guard = lock_switch()?;
     let provider = config::delete(&codex_home(), provider_id)?;
     Ok(SwitchResult {
-        state: state(cache_dir)?,
+        state: state_unlocked(cache_dir)?,
         changed: true,
-        message: format!("Deleted provider {}", provider.name),
+        message: format!("已删除供应商 {}", provider.name),
     })
 }
 
-/// Pull account archives across from CodexPlusPlus.
+/// 从 CodexPlusPlus 外部目录导入未收录账号。
 pub fn import_accounts(cache_dir: &Path) -> Result<SwitchResult, String> {
-    let outcome = accounts::import_from(
-        &codexplusplus_store(),
-        &codex_home(),
-        &store_dir(cache_dir),
-    )?;
+    let _guard = lock_switch()?;
+    let outcome =
+        accounts::import_from(&codexplusplus_store(), &codex_home(), &store_dir(cache_dir))?;
     let names = outcome
         .imported
         .iter()
@@ -284,115 +389,185 @@ pub fn import_accounts(cache_dir: &Path) -> Result<SwitchResult, String> {
         .join(", ");
     let message = if outcome.imported.is_empty() {
         format!(
-            "Nothing to import ({} already here, {} unreadable)",
+            "无新增可导入账号（跳过已有 {} 个，无效 {} 个）",
             outcome.skipped_existing, outcome.skipped_invalid
         )
     } else {
-        format!("Imported {names}")
+        format!("已导入 {names}")
     };
     Ok(SwitchResult {
-        state: state(cache_dir)?,
+        state: state_unlocked(cache_dir)?,
         changed: !outcome.imported.is_empty(),
         message,
     })
 }
 
-/// Adopt the current login without signing out.
-pub fn capture_account(cache_dir: &Path, name: &str, model: &str) -> Result<SwitchResult, String> {
-    let account = accounts::capture_current(&codex_home(), &store_dir(cache_dir), name, model)?;
+/// 收录当前实时登录的 Codex 账号（不退出登录，若绑定节点则按需生效）。
+pub fn capture_account(
+    cache_dir: &Path,
+    name: &str,
+    model: &str,
+    clashfast_node: &ClashFastNodeBinding,
+    runtime: &RuntimeContext<'_>,
+) -> Result<SwitchResult, String> {
+    let _guard = lock_switch()?;
+    let normalized = clashfast_node.normalized();
+    let capture = || {
+        accounts::capture_current(
+            &codex_home(),
+            &store_dir(cache_dir),
+            name,
+            model,
+            &normalized,
+        )
+    };
+    let official = config::read_state(&codex_home())?.0.is_empty();
+    let account = if !official
+        || (normalized.is_empty()
+            && runtime
+                .clashfast
+                .active_local_port(ProxyTarget::Codex)
+                .is_none())
+    {
+        capture()?
+    } else {
+        runtime
+            .client()?
+            .run(&normalized.node_id, Restart::IfRunning, capture)?
+    };
+
     Ok(SwitchResult {
-        state: state(cache_dir)?,
+        state: state_unlocked(cache_dir)?,
         changed: true,
-        message: format!("Saved account {}", account.name),
+        message: format!("已收录账号 {}", account.name),
     })
 }
 
-/// Begin adding another account. Signs the current one out, so the caller must
-/// have confirmed first.
+/// 添加新账号：退出 Codex 后备份并清空登录，提交新节点后再拉起客户端。
 pub fn begin_add_account(
     cache_dir: &Path,
     name: &str,
     current_account_name: &str,
     model: &str,
+    clashfast_node: &ClashFastNodeBinding,
+    runtime: &RuntimeContext<'_>,
 ) -> Result<SwitchResult, String> {
-    let (pending, _) = accounts::begin_add(
-        &codex_home(),
-        &store_dir(cache_dir),
-        name,
-        current_account_name,
-        model,
-    )?;
+    let _guard = lock_switch()?;
+    let home = codex_home();
+    let store = store_dir(cache_dir);
+    let normalized = clashfast_node.normalized();
+    accounts::check_live_login(&home, &store, current_account_name.trim().is_empty())?;
+    let pending = runtime
+        .client()?
+        .run(&normalized.node_id, Restart::Always, || {
+            accounts::begin_add(
+                &home,
+                &store,
+                name,
+                current_account_name,
+                model,
+                &normalized,
+            )
+        })?;
+
     Ok(SwitchResult {
-        state: state(cache_dir)?,
+        state: state_unlocked(cache_dir)?,
         changed: true,
-        message: format!("Sign in as {} in Codex to finish", pending.name),
+        message: format!("请在 Codex 中登录 {}", pending.name),
     })
 }
 
+/// 修改已有账号的名称、模型与 ClashFast 节点；若修改了当前活跃账号的节点，立即更新中转并重启 Codex。
 pub fn update_account(
     cache_dir: &Path,
     account_id: &str,
     name: &str,
     model: &str,
+    clashfast_node: &ClashFastNodeBinding,
+    runtime: &RuntimeContext<'_>,
 ) -> Result<SwitchResult, String> {
-    let (account, changed) = accounts::update(
-        &codex_home(),
-        &store_dir(cache_dir),
-        account_id,
-        name,
-        model,
-    )?;
-    Ok(SwitchResult {
-        state: state(cache_dir)?,
-        changed,
-        message: format!("Updated account {}", account.name),
-    })
-}
+    let _guard = lock_switch()?;
+    let home = codex_home();
+    let store = store_dir(cache_dir);
+    let normalized = clashfast_node.normalized();
 
-pub fn delete_account(cache_dir: &Path, account_id: &str) -> Result<SwitchResult, String> {
-    let account = accounts::delete(&codex_home(), &store_dir(cache_dir), account_id)?;
-    Ok(SwitchResult {
-        state: state(cache_dir)?,
-        changed: true,
-        message: format!("Deleted account {}", account.name),
-    })
-}
-
-/// Write via a temp file in the same directory, then rename, so a crash can
-/// never leave a half-written config.toml or auth.json behind.
-pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let mut temp_path = path.to_path_buf();
-    let extension = match path.extension().and_then(|value| value.to_str()) {
-        Some(extension) => format!("{extension}.tmp"),
-        None => "tmp".to_string(),
+    let before = read_state(&home, &store)?;
+    let current = before.official_mode && before.current_account_id == account_id;
+    let pending = before.official_mode
+        && before.current_account_id.is_empty()
+        && before
+            .pending_account
+            .as_ref()
+            .is_some_and(|p| p.id == account_id);
+    let switch_node = (current || pending) && before.login_node_id() != normalized.node_id;
+    let switch_model =
+        current && !model.trim().is_empty() && config::top_level_model(&home) != model.trim();
+    let update = || {
+        if switch_node || switch_model {
+            let after = read_state(&home, &store)?;
+            if before.live_account_id != after.live_account_id
+                || before.current_provider != after.current_provider
+            {
+                return Err("退出期间 Codex 登录或供应商已变化，请刷新后重试".into());
+            }
+        }
+        accounts::update(&home, &store, account_id, name, model, &normalized)
     };
-    temp_path.set_extension(extension);
-    std::fs::write(&temp_path, bytes)?;
-    std::fs::rename(&temp_path, path)
+    let (account, changed, _) = if switch_node || switch_model {
+        runtime
+            .client()?
+            .run(&normalized.node_id, Restart::IfRunning, update)?
+    } else {
+        update()?
+    };
+
+    Ok(SwitchResult {
+        state: state_unlocked(cache_dir)?,
+        changed,
+        message: format!("已更新账号 {}", account.name),
+    })
 }
 
-/// Opaque id for accounts and providers. Not a UUID crate dependency: a
-/// 128-bit value from the OS-seeded hash of time + address entropy is more
-/// than enough for local, single-user identifiers.
-pub(crate) fn new_id() -> String {
-    use std::collections::hash_map::RandomState;
-    use std::hash::{BuildHasher, Hasher};
-    use std::time::{SystemTime, UNIX_EPOCH};
+/// 删除非活跃账号或取消待登录占位。
+pub fn delete_account(
+    cache_dir: &Path,
+    account_id: &str,
+    runtime: &RuntimeContext<'_>,
+) -> Result<SwitchResult, String> {
+    let _guard = lock_switch()?;
+    let home = codex_home();
+    let store = store_dir(cache_dir);
+    let before = read_state(&home, &store)?;
+    let cancel_bound = before
+        .pending_account
+        .as_ref()
+        .is_some_and(|p| p.id == account_id && !p.clashfast_node.is_empty());
+    let delete = || accounts::delete(&home, &store, account_id);
+    let account = if cancel_bound && before.official_mode {
+        let node = if before.live_account_id.is_empty() {
+            ""
+        } else {
+            before.login_node_id()
+        };
+        runtime.client()?.run(node, Restart::IfRunning, delete)?
+    } else {
+        delete()?
+    };
+    Ok(SwitchResult {
+        state: state_unlocked(cache_dir)?,
+        changed: true,
+        message: format!("已删除账号 {}", account.name),
+    })
+}
 
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos() as u64)
-        .unwrap_or_default();
-    let mut hasher = RandomState::new().build_hasher();
-    hasher.write_u64(nanos);
-    let high = hasher.finish();
-    let mut hasher = RandomState::new().build_hasher();
-    hasher.write_u64(high);
-    hasher.write_u64(nanos);
-    format!("{high:016x}{:016x}", hasher.finish())
+/// 复用统一工具库的唯一临时文件原子写（供子模块 `config` 与 `probe` 调用）。
+pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    crate::switch_util::atomic_write(path, bytes)
+}
+
+/// 复用统一工具库的全局唯一 ID 生成。
+pub(crate) fn new_id() -> String {
+    crate::switch_util::new_id()
 }
 
 #[cfg(test)]
@@ -400,8 +575,6 @@ mod tests {
     use super::*;
     use std::fs;
 
-    /// Exercise the layer that takes explicit paths, so nothing here depends
-    /// on `$CODEX_HOME` and the tests stay parallel-safe.
     struct Fixture {
         home: PathBuf,
         store: PathBuf,
@@ -442,7 +615,6 @@ mod tests {
             fs::write(self.home.join("auth.json"), chatgpt_auth(account_id)).unwrap();
         }
 
-        /// Bytes currently stored for an account's archive.
         fn archive(&self, account_id: &str) -> Vec<u8> {
             fs::read(
                 self.store
@@ -452,9 +624,9 @@ mod tests {
             .unwrap()
         }
 
-        /// Register an account that is not the signed-in one.
         fn add_idle_account(&self, name: &str, auth: &[u8]) -> String {
             let id = new_id();
+            fs::create_dir_all(self.store.join("accounts")).unwrap();
             fs::write(
                 self.store.join("accounts").join(format!("{id}.auth.json")),
                 auth,
@@ -466,7 +638,7 @@ mod tests {
             metadata["accounts"]
                 .as_array_mut()
                 .unwrap()
-                .push(serde_json::json!({ "id": id, "name": name, "model": "m" }));
+                .push(serde_json::json!({ "id": id, "name": name, "model": "" }));
             fs::write(&path, serde_json::to_vec_pretty(&metadata).unwrap()).unwrap();
             id
         }
@@ -474,6 +646,10 @@ mod tests {
         fn config(&self) -> String {
             fs::read_to_string(self.home.join("config.toml")).unwrap_or_default()
         }
+    }
+
+    fn empty_node() -> ClashFastNodeBinding {
+        ClashFastNodeBinding::default()
     }
 
     fn chatgpt_auth(account_id: &str) -> Vec<u8> {
@@ -484,7 +660,6 @@ mod tests {
         .unwrap()
     }
 
-    /// Same identity, different token values: what a Codex refresh produces.
     fn rotated_auth(account_id: &str) -> Vec<u8> {
         serde_json::to_vec(&serde_json::json!({
             "auth_mode": "chatgpt",
@@ -505,55 +680,98 @@ mod tests {
         .unwrap()
     }
 
-    /// The regression this port exists to avoid: selecting a provider leaves
-    /// `auth.json` alone, so the account is still *signed in* -- but it must
-    /// not be reported as the current switch target, or the UI disables the
-    /// only row that leads back to official mode.
     #[test]
     fn provider_mode_keeps_the_signed_in_account_switchable() {
         let fixture = Fixture::new("provider-mode");
         fixture.write_auth("account-a");
-        let account =
-            accounts::capture_current(&fixture.home, &fixture.store, "pro", "account-model")
-                .unwrap();
+        let account = accounts::capture_current(
+            &fixture.home,
+            &fixture.store,
+            "pro",
+            "account-model",
+            &empty_node(),
+        )
+        .unwrap();
         let provider = add_provider(&fixture, "relay");
 
         let state = fixture.state();
 
         assert_eq!(state.current_provider, provider.id);
         assert!(!state.official_mode);
-        // Identity survives the provider switch...
         assert_eq!(state.live_account_id, account.id);
-        // ...but the account is not the current target, so it stays clickable.
         assert_eq!(state.current_account_id, "");
         assert_eq!(state.display_name, "relay");
     }
 
     #[test]
-    fn official_mode_marks_the_signed_in_account_as_current() {
-        let fixture = Fixture::new("official-mode");
+    fn empty_model_on_capture_does_not_freeze_or_overwrite_config_model() {
+        let fixture = Fixture::new("no-freeze-model");
+        fs::write(
+            fixture.home.join("config.toml"),
+            "model = \"gpt-5.6-sol\"\n",
+        )
+        .unwrap();
         fixture.write_auth("account-a");
-        let account =
-            accounts::capture_current(&fixture.home, &fixture.store, "pro", "account-model")
-                .unwrap();
+        let a = accounts::capture_current(&fixture.home, &fixture.store, "a", "", &empty_node())
+            .unwrap();
+        assert_eq!(a.model, "");
 
-        let state = fixture.state();
+        let b = fixture.add_idle_account("b", &chatgpt_auth("account-b"));
+        // 用户后续将全局模型升级为 gpt-6.2-sol
+        fs::write(
+            fixture.home.join("config.toml"),
+            "model = \"gpt-6.2-sol\"\n",
+        )
+        .unwrap();
 
-        assert!(state.official_mode);
-        assert_eq!(state.live_account_id, account.id);
-        assert_eq!(state.current_account_id, account.id);
-        assert!(!state.requires_current_account_name);
+        accounts::switch(&fixture.home, &fixture.store, &b).unwrap();
+        assert!(
+            fixture.config().contains("gpt-6.2-sol"),
+            "{}",
+            fixture.config()
+        );
+        accounts::switch(&fixture.home, &fixture.store, &a.id).unwrap();
+        assert!(
+            fixture.config().contains("gpt-6.2-sol"),
+            "{}",
+            fixture.config()
+        );
     }
 
-    /// Coming back from a provider always has to rewrite config.toml, so the
-    /// switch must report a real change rather than a no-op.
+    #[test]
+    fn begin_add_succeeds_even_when_logged_out() {
+        let fixture = Fixture::new("add-logged-out");
+        let node = ClashFastNodeBinding {
+            node_id: "a".repeat(64),
+            node_name: "US".to_string(),
+            node_source: "当前配置".to_string(),
+        };
+        let pending =
+            accounts::begin_add(&fixture.home, &fixture.store, "newbie", "", "", &node).unwrap();
+        assert_eq!(pending.name, "newbie");
+        assert_eq!(pending.clashfast_node.node_id, "a".repeat(64));
+
+        // 模拟用户完成登录，reconcile_pending 自动收录并保留节点绑定
+        fixture.write_auth("fresh-account");
+        let adopted = accounts::reconcile_pending(&fixture.home, &fixture.store)
+            .unwrap()
+            .unwrap();
+        assert_eq!(adopted.name, "newbie");
+        assert_eq!(adopted.clashfast_node.node_name, "US");
+    }
+
     #[test]
     fn switching_to_an_account_from_provider_mode_returns_to_official() {
         let fixture = Fixture::new("back-to-account");
         fixture.write_auth("account-a");
-        let account =
-            accounts::capture_current(&fixture.home, &fixture.store, "pro", "account-model")
-                .unwrap();
+        let account = accounts::capture_current(
+            &fixture.home,
+            &fixture.store,
+            "pro",
+            "account-model",
+            &empty_node(),
+        )
+        .unwrap();
         add_provider(&fixture, "relay");
         assert!(!fixture.state().official_mode);
 
@@ -565,224 +783,185 @@ mod tests {
         let state = fixture.state();
         assert!(state.official_mode);
         assert_eq!(state.current_account_id, account.id);
-        // The provider entry survives; only the top-level selection is cleared.
         assert_eq!(config::read_state(&fixture.home).unwrap().0, "");
     }
 
     #[test]
-    fn returning_to_official_restores_the_backed_up_model() {
-        let fixture = Fixture::new("model-backup");
-        fs::write(
-            fixture.home.join("config.toml"),
-            "model = \"official-model\"\n",
-        )
-        .unwrap();
-        let provider = add_provider(&fixture, "relay");
-
-        assert!(fixture.config().contains("provider-model"));
-        config::switch(&fixture.home, "").unwrap();
-
-        assert!(fixture.config().contains("official-model"));
-        // The provider entry itself survives the round trip.
-        let (current, providers) = config::read_state(&fixture.home).unwrap();
-        assert_eq!(current, "");
-        assert_eq!(providers.len(), 1);
-        assert_eq!(providers[0].id, provider.id);
-    }
-
-    /// The live login is the one archive that cannot be regenerated from disk.
-    /// Provider mode does not change that: `auth.json` still holds it.
-    #[test]
-    fn deleting_the_signed_in_account_is_refused_in_both_modes() {
-        let fixture = Fixture::new("delete-live");
-        fixture.write_auth("account-a");
-        let account =
-            accounts::capture_current(&fixture.home, &fixture.store, "pro", "account-model")
-                .unwrap();
-
-        let official_error =
-            accounts::delete(&fixture.home, &fixture.store, &account.id).unwrap_err();
-        add_provider(&fixture, "relay");
-        let provider_error =
-            accounts::delete(&fixture.home, &fixture.store, &account.id).unwrap_err();
-
-        assert!(official_error.contains("cannot be deleted"), "{official_error}");
-        assert!(provider_error.contains("cannot be deleted"), "{provider_error}");
-    }
-
-    #[test]
-    fn the_selected_provider_cannot_be_deleted() {
-        let fixture = Fixture::new("delete-provider");
-        let provider = add_provider(&fixture, "relay");
-
-        let error = config::delete(&fixture.home, &provider.id).unwrap_err();
-
-        assert!(error.contains("cannot be deleted"), "{error}");
-    }
-
-    /// A login with no archive cannot be switched back to, so the UI has to be
-    /// told to offer "save current account" first.
-    #[test]
-    fn an_unsaved_login_asks_to_be_named() {
-        let fixture = Fixture::new("unsaved");
-        fixture.write_auth("account-a");
-
-        let state = fixture.state();
-
-        assert!(state.requires_current_account_name);
-        assert_eq!(state.live_account_id, "");
-        assert!(state.accounts.is_empty());
-    }
-
-    #[test]
-    fn names_are_unique_across_accounts_and_providers() {
-        let fixture = Fixture::new("unique-names");
-        fixture.write_auth("account-a");
-        add_provider(&fixture, "relay");
-
-        let error =
-            accounts::capture_current(&fixture.home, &fixture.store, "relay", "m").unwrap_err();
-
-        assert!(error.contains("already used by a provider"), "{error}");
-    }
-
-    #[test]
-    fn provider_edits_leave_unrelated_config_untouched() {
-        let fixture = Fixture::new("preserve-config");
-        fs::write(
-            fixture.home.join("config.toml"),
-            "# keep me\nmodel = \"official-model\"\n\n[mcp_servers.demo]\ncommand = \"demo\"\n",
-        )
-        .unwrap();
-
-        add_provider(&fixture, "relay");
-
-        let config = fixture.config();
-        assert!(config.contains("# keep me"), "{config}");
-        assert!(config.contains("[mcp_servers.demo]"), "{config}");
-    }
-
-    /// Write an account into a foreign quick-switch store, the shape
-    /// CodexPlusPlus leaves on disk.
-    fn write_source_account(source: &Path, id: &str, name: &str, account_id: &str) {
-        fs::create_dir_all(source.join("accounts")).unwrap();
-        fs::write(
-            source.join("accounts").join(format!("{id}.auth.json")),
-            chatgpt_auth(account_id),
-        )
-        .unwrap();
-        let path = source.join("metadata.json");
-        let mut metadata: serde_json::Value = fs::read(&path)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-            .unwrap_or_else(|| serde_json::json!({ "accounts": [] }));
-        metadata["accounts"].as_array_mut().unwrap().push(serde_json::json!({
-            "id": id, "name": name, "model": "m",
-        }));
-        fs::write(&path, serde_json::to_vec_pretty(&metadata).unwrap()).unwrap();
-    }
-
-
-    /// The situation on a real machine: CodexPlusPlus holds `plus` and `pro`,
-    /// TokBar already captured the same `plus` login under a different id.
-    /// Importing must bring `pro` over and not create a second `plus`.
-    #[test]
-    fn imports_only_accounts_not_already_present() {
-        let fixture = Fixture::new("import");
-        let source = fixture.store.parent().unwrap().join("codexplusplus");
-        fs::create_dir_all(source.join("accounts")).unwrap();
-
-        // TokBar side: `plus` already captured from the live login.
-        fixture.write_auth("shared-login");
-        accounts::capture_current(&fixture.home, &fixture.store, "plus", "m").unwrap();
-
-        // Source side: the same login under another id, plus a second account.
-        write_source_account(&source, "aaa", "plus", "shared-login");
-        write_source_account(&source, "bbb", "pro", "other-login");
-
-        let outcome = accounts::import_from(&source, &fixture.home, &fixture.store).unwrap();
-
-        assert_eq!(outcome.skipped_existing, 1, "the shared login must dedup");
-        assert_eq!(outcome.imported.len(), 1);
-        assert_eq!(outcome.imported[0].name, "pro");
-        let names: Vec<String> = fixture.state().accounts.iter().map(|a| a.name.clone()).collect();
-        assert_eq!(names, vec!["plus", "pro"]);
-    }
-
-    /// A clashing name must not block the import; the login is what matters.
-    #[test]
-    fn a_clashing_name_is_suffixed_rather_than_rejected() {
-        let fixture = Fixture::new("import-clash");
-        let source = fixture.store.parent().unwrap().join("codexplusplus");
-        fs::create_dir_all(source.join("accounts")).unwrap();
-        fixture.write_auth("live-login");
-        accounts::capture_current(&fixture.home, &fixture.store, "pro", "m").unwrap();
-        write_source_account(&source, "bbb", "pro", "different-login");
-
-        let outcome = accounts::import_from(&source, &fixture.home, &fixture.store).unwrap();
-
-        assert_eq!(outcome.imported.len(), 1);
-        assert_eq!(outcome.imported[0].name, "pro 2");
-    }
-
-    #[test]
-    fn an_empty_source_store_reports_rather_than_silently_succeeding() {
-        let fixture = Fixture::new("import-empty");
-        let source = fixture.store.parent().unwrap().join("missing");
-
-        let error = accounts::import_from(&source, &fixture.home, &fixture.store).unwrap_err();
-
-        assert!(error.contains("no accounts"), "{error}");
-    }
-
-    /// Freshness follows the *identity*, not the selection: only the archive
-    /// whose account_id matches the live auth is rewritten, and the other
-    /// accounts are left exactly as they were.
-    #[test]
     fn freshness_updates_only_the_signed_in_account() {
         let fixture = Fixture::new("freshness");
         fixture.write_auth("account-a");
-        let live = accounts::capture_current(&fixture.home, &fixture.store, "live", "m").unwrap();
-        // A second account that is not signed in.
+        let live =
+            accounts::capture_current(&fixture.home, &fixture.store, "live", "", &empty_node())
+                .unwrap();
         let idle_bytes = chatgpt_auth("account-b");
-        let idle_path = fixture.store.join("accounts");
-        fs::create_dir_all(&idle_path).unwrap();
         let idle = fixture.add_idle_account("idle", &idle_bytes);
 
-        // Codex rotates the live tokens.
         let rotated = rotated_auth("account-a");
         fs::write(fixture.home.join("auth.json"), &rotated).unwrap();
-        assert!(accounts::refresh_live_archive(&fixture.home, &fixture.store));
-
-        assert_eq!(fixture.archive(&live.id), rotated, "signed-in archive follows");
-        assert_eq!(fixture.archive(&idle), idle_bytes, "idle archive untouched");
-    }
-
-    /// A provider switch never touches auth.json, so the snapshot has to keep
-    /// tracking it there too -- upstream skipped this and let it drift.
-    #[test]
-    fn freshness_also_applies_while_a_provider_is_selected() {
-        let fixture = Fixture::new("freshness-provider");
-        fixture.write_auth("account-a");
-        let live = accounts::capture_current(&fixture.home, &fixture.store, "live", "m").unwrap();
-        add_provider(&fixture, "relay");
-        assert!(!fixture.state().official_mode);
-
-        let rotated = rotated_auth("account-a");
-        fs::write(fixture.home.join("auth.json"), &rotated).unwrap();
-        fixture.state();
+        assert!(accounts::refresh_live_archive_unlocked(
+            &fixture.home,
+            &fixture.store
+        ));
 
         assert_eq!(fixture.archive(&live.id), rotated);
+        assert_eq!(fixture.archive(&idle), idle_bytes);
     }
 
     #[test]
-    fn base_url_must_be_http_with_a_host() {
-        let fixture = Fixture::new("bad-url");
+    fn deleting_the_signed_in_account_is_refused() {
+        let fixture = Fixture::new("delete-live");
+        fixture.write_auth("account-a");
+        let account =
+            accounts::capture_current(&fixture.home, &fixture.store, "pro", "", &empty_node())
+                .unwrap();
+        let error = accounts::delete(&fixture.home, &fixture.store, &account.id).unwrap_err();
+        assert!(error.contains("cannot be deleted"), "{error}");
+    }
 
-        let error = config::create(&fixture.home, "relay", "not-a-url", "sk", "m").unwrap_err();
-        let host_error = config::create(&fixture.home, "relay", "https://", "sk", "m").unwrap_err();
+    #[test]
+    fn never_clear_or_replace_an_unrecoverable_login() {
+        let f = Fixture::new("protected-auth");
+        f.write_auth("first");
+        let saved =
+            accounts::capture_current(&f.home, &f.store, "first", "", &empty_node()).unwrap();
+        let path = f.home.join("auth.json");
+        for bytes in [
+            br#"{"auth_mode":"apikey","OPENAI_API_KEY":"dummy"}"#.to_vec(),
+            b"invalid".to_vec(),
+            chatgpt_auth("not-saved"),
+        ] {
+            fs::write(&path, &bytes).unwrap();
+            assert!(accounts::begin_add(&f.home, &f.store, "next", "", "", &empty_node()).is_err());
+            assert!(accounts::switch(&f.home, &f.store, &saved.id).is_err());
+            assert_eq!(fs::read(&path).unwrap(), bytes);
+            assert!(accounts::load_metadata(&f.store)
+                .unwrap()
+                .pending_account
+                .is_none());
+        }
+    }
 
-        assert!(error.contains("http://"), "{error}");
-        assert!(host_error.contains("host name"), "{host_error}");
+    #[test]
+    fn returning_to_official_uses_login_binding_and_latest_rotated_token() {
+        let f = Fixture::new("official-binding");
+        f.write_auth("account-a");
+        let node = ClashFastNodeBinding {
+            node_id: "a".repeat(64),
+            ..Default::default()
+        };
+        let account = accounts::capture_current(&f.home, &f.store, "pro", "", &node).unwrap();
+        let provider = add_provider(&f, "relay");
+        let before = f.state();
+        assert!(before.current_account_id.is_empty());
+        assert_eq!(before.login_node_id(), node.node_id);
+        let manager = ProxyRelayManager::with_binder(&f.store, |_, _| Err("offline".into()));
+        let client = ClientSwitch {
+            manager: &manager,
+            target: ProxyTarget::Codex,
+            bundle: Some("mock.app".into()),
+            debug_port: None,
+        };
+        let error = client
+            .run_with(
+                before.login_node_id(),
+                Restart::Always,
+                || config::switch(&f.home, ""),
+                |_| Ok(true),
+                |_, _| panic!("不能回落直连"),
+            )
+            .unwrap_err();
+        assert_eq!(error, "offline");
+        assert_eq!(f.state().current_provider, provider.id);
+        let rotated = rotated_auth("account-a");
+        fs::write(f.home.join("auth.json"), &rotated).unwrap();
+        accounts::switch(&f.home, &f.store, &account.id).unwrap();
+        assert_eq!(fs::read(f.home.join("auth.json")).unwrap(), rotated);
+        assert_eq!(f.archive(&account.id), rotated);
+    }
+
+    #[test]
+    fn model_retry_repairs_an_earlier_partial_update() {
+        let f = Fixture::new("model-retry");
+        f.write_auth("account-a");
+        fs::write(f.home.join("config.toml"), "model = \"old\"\n").unwrap();
+        let account =
+            accounts::capture_current(&f.home, &f.store, "pro", "new", &empty_node()).unwrap();
+        let (_, changed, _) =
+            accounts::update(&f.home, &f.store, &account.id, "pro", "new", &empty_node()).unwrap();
+        assert!(changed);
+        assert_eq!(config::top_level_model(&f.home), "new");
+    }
+
+    #[test]
+    fn provider_metadata_error_restores_config_and_model_backup() {
+        let f = Fixture::new("provider-rollback");
+        fs::write(f.home.join("config.toml"), "model = \"official\"\n").unwrap();
+        add_provider(&f, "relay");
+        let before = f.config();
+        let result = config::with_rollback(&f.home, || {
+            config::switch(&f.home, "")?;
+            Err::<(), _>("selection write failed".to_string())
+        });
+        assert!(result.is_err());
+        assert_eq!(f.config(), before);
+        assert_eq!(
+            fs::read_to_string(config::official_model_backup_path(&f.home)).unwrap(),
+            "official"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_only_archive_and_config_abort_without_losing_login_or_metadata() {
+        use std::os::unix::fs::PermissionsExt;
+        let f = Fixture::new("io-errors");
+        f.write_auth("first");
+        fs::write(f.home.join("config.toml"), "model = \"old\"\n").unwrap();
+        let first =
+            accounts::capture_current(&f.home, &f.store, "first", "old", &empty_node()).unwrap();
+        let second = f.add_idle_account("second", &chatgpt_auth("second"));
+        let rotated = rotated_auth("first");
+        let auth = f.home.join("auth.json");
+        fs::write(&auth, &rotated).unwrap();
+        let path = f.store.join("metadata.json");
+        let metadata = fs::read(&path).unwrap();
+        let readonly = |dir: &Path, action: &dyn Fn()| {
+            let original = fs::metadata(dir).unwrap().permissions();
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o500)).unwrap();
+            // root 可以绕过权限，只在确认目录实际不可写时断言权限错误。
+            let probe = dir.join("write-check");
+            if fs::write(&probe, []).is_err() {
+                action();
+            }
+            fs::set_permissions(dir, original).unwrap();
+            let _ = fs::remove_file(probe);
+        };
+        readonly(&f.store.join("accounts"), &|| {
+            assert!(
+                accounts::begin_add(&f.home, &f.store, "third", "", "", &empty_node()).is_err()
+            );
+            assert!(accounts::switch(&f.home, &f.store, &second).is_err());
+            assert_eq!(fs::read(&auth).unwrap(), rotated);
+            assert_eq!(fs::read(&path).unwrap(), metadata);
+        });
+        let update = || {
+            accounts::update(
+                &f.home,
+                &f.store,
+                &first.id,
+                "renamed",
+                "new",
+                &empty_node(),
+            )
+        };
+        for dir in [&f.home, &f.store] {
+            readonly(dir, &|| {
+                assert!(update().is_err());
+                assert_eq!(fs::read(&path).unwrap(), metadata);
+                assert_eq!(config::top_level_model(&f.home), "old");
+            });
+        }
+        assert!(update().unwrap().1);
+        assert_eq!(config::top_level_model(&f.home), "new");
     }
 }

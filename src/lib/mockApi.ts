@@ -4,7 +4,12 @@
 // the page renders identical numbers, which keeps screenshot diffs clean.
 
 import type {
+  AntigravityAccount,
+  AntigravitySwitchResult,
+  AntigravitySwitchState,
   Block,
+  ClashFastCatalog,
+  ClashFastNodeBinding,
   CodexAccount,
   CodexProbeState,
   CodexProvider,
@@ -30,6 +35,7 @@ import type {
 
 const flags: FeatureFlags = {
   codexSwitchEnabled: false,
+  antigravitySwitchEnabled: false,
   sessionDeleteEnabled: false,
   sessionDeleteAgents: ["claude-code", "codex"],
   codexInjectEnabled: false,
@@ -45,8 +51,47 @@ const flags: FeatureFlags = {
 };
 
 let mockAccounts: CodexAccount[] = [
-  { id: "acct-plus", name: "plus", model: "gpt-5.2-codex" },
+  { id: "acct-plus", name: "plus", model: "" },
 ];
+let mockAgyAccounts: AntigravityAccount[] = [
+  {
+    id: "agy-main",
+    name: "main",
+    clashfastNode: {
+      nodeId: "a".repeat(64),
+      nodeName: "US-01",
+      nodeSource: "当前配置",
+    },
+  },
+];
+let mockAgyLiveId = "agy-main";
+
+const mockClashFastCatalog: ClashFastCatalog = {
+  ready: true,
+  revision: "f".repeat(64),
+  nodes: [
+    { id: "a".repeat(64), name: "US-01", source: "当前配置" },
+    { id: "b".repeat(64), name: "JP-02", source: "订阅示例" },
+  ],
+  error: "",
+};
+
+/** 构造浏览器预览用的 Antigravity 切换状态 */
+function agyState(): AntigravitySwitchState {
+  return {
+    accounts: mockAgyAccounts,
+    liveAccountId: mockAgyLiveId,
+    currentAccountId: mockAgyLiveId,
+    pendingAccount: null,
+    requiresCurrentAccountName: false,
+    capturedAccount: null,
+  };
+}
+
+/** 构造浏览器预览用的 Antigravity 切换返回体 */
+function agyResult(message: string, changed = true): AntigravitySwitchResult {
+  return { state: agyState(), changed, message };
+}
 let mockProviders: CodexProvider[] = [
   {
     id: "provider-relay",
@@ -59,7 +104,7 @@ let mockProviders: CodexProvider[] = [
 const mockProbes: Record<string, CodexProbeState> = {};
 let mockCurrentProvider = "";
 /** Whoever auth.json holds. Unchanged by provider switches, on purpose. */
-const mockLiveAccountId = "acct-plus";
+let mockLiveAccountId = "acct-plus";
 
 function codexState(captured: CodexAccount | null = null): CodexSwitchState {
   const officialMode = mockCurrentProvider === "";
@@ -547,6 +592,8 @@ export async function mockInvoke<T>(
     case "set_feature_flag": {
       const enabled = args?.enabled === true;
       if (args?.flag === "codexSwitch") flags.codexSwitchEnabled = enabled;
+      else if (args?.flag === "antigravitySwitch")
+        flags.antigravitySwitchEnabled = enabled;
       else if (args?.flag === "codexInject") flags.codexInjectEnabled = enabled;
       else {
         flags.sessionDeleteEnabled = enabled;
@@ -560,6 +607,8 @@ export async function mockInvoke<T>(
 
       return { ...flags } as T;
     }
+    case "clashfast_nodes":
+      return structuredClone(mockClashFastCatalog) as T;
     case "codex_account_probe_states":
       return structuredClone(mockProbes) as T;
     case "codex_account_probe": {
@@ -583,6 +632,7 @@ export async function mockInvoke<T>(
     case "codex_switch_select": {
       const id = String(args?.id ?? "");
       mockCurrentProvider = args?.kind === "provider" ? id : "";
+      if (args?.kind === "account") mockLiveAccountId = id;
       return codexResult(`Switched to ${id}`) as T;
     }
     case "codex_switch_official": {
@@ -630,6 +680,7 @@ export async function mockInvoke<T>(
         id: `acct-${mockAccounts.length + 1}`,
         name: String(args?.name ?? "account"),
         model: String(args?.model ?? ""),
+        clashfastNode: args?.clashfastNode as ClashFastNodeBinding | undefined,
       };
       mockAccounts = [...mockAccounts, account];
       return codexResult(`Saved account ${account.name}`) as T;
@@ -637,7 +688,14 @@ export async function mockInvoke<T>(
     case "codex_account_update": {
       mockAccounts = mockAccounts.map((a) =>
         a.id === args?.id
-          ? { ...a, name: String(args?.name ?? a.name), model: String(args?.model ?? a.model) }
+          ? {
+              ...a,
+              name: String(args?.name ?? a.name),
+              model: String(args?.model ?? a.model),
+              clashfastNode: args?.clashfastNode as
+                | ClashFastNodeBinding
+                | undefined,
+            }
           : a,
       );
       return codexResult("Updated account") as T;
@@ -645,6 +703,40 @@ export async function mockInvoke<T>(
     case "codex_account_delete":
       mockAccounts = mockAccounts.filter((a) => a.id !== args?.id);
       return codexResult("Deleted account") as T;
+    case "antigravity_switch_state":
+      return agyState() as T;
+    case "antigravity_switch_select": {
+      const id = String(args?.id ?? "");
+      mockAgyLiveId = id;
+      return agyResult(`已切换账号`) as T;
+    }
+    case "antigravity_account_capture":
+    case "antigravity_account_add": {
+      const account: AntigravityAccount = {
+        id: `agy-${mockAgyAccounts.length + 1}`,
+        name: String(args?.name ?? "account"),
+        clashfastNode: args?.clashfastNode as ClashFastNodeBinding | undefined,
+      };
+      mockAgyAccounts = [...mockAgyAccounts, account];
+      return agyResult(`已保存账号 ${account.name}`) as T;
+    }
+    case "antigravity_account_update": {
+      mockAgyAccounts = mockAgyAccounts.map((a) =>
+        a.id === args?.id
+          ? {
+              ...a,
+              name: String(args?.name ?? a.name),
+              clashfastNode: args?.clashfastNode as
+                | ClashFastNodeBinding
+                | undefined,
+            }
+          : a,
+      );
+      return agyResult("已更新账号") as T;
+    }
+    case "antigravity_account_delete":
+      mockAgyAccounts = mockAgyAccounts.filter((a) => a.id !== args?.id);
+      return agyResult("已删除账号") as T;
     case "set_codex_app_path":
       flags.codexAppPath = String(args?.path ?? "");
       return { ...flags } as T;

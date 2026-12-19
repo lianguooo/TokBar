@@ -5,6 +5,7 @@ import { api, type FeatureFlagKey, type FeatureFlags } from "@/lib/api";
  *  so this is only about what the UI offers. */
 const DEFAULT: FeatureFlags = {
   codexSwitchEnabled: false,
+  antigravitySwitchEnabled: false,
   sessionDeleteEnabled: false,
   sessionDeleteAgents: [],
   codexInjectEnabled: false,

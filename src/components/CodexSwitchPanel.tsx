@@ -11,6 +11,8 @@ import {
 } from "lucide-react";
 import {
   api,
+  EMPTY_CLASHFAST_NODE,
+  type ClashFastNodeBinding,
   type CodexAccount,
   type CodexProbeState,
   type CodexProvider,
@@ -19,13 +21,11 @@ import {
 } from "@/lib/api";
 import { useI18n } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
+import { useAccountSwitch } from "@/lib/useAccountSwitch";
+import { ClashFastNodeSelect } from "@/components/ClashFastNodeSelect";
 import { CodexAccountProbe } from "@/components/CodexAccountProbe";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-
-/** While an account waits for its sign-in, poll so the panel adopts it
- *  without the user having to come back and refresh. */
-const PENDING_POLL_MS = 4000;
 
 type Form =
   | {
@@ -36,14 +36,26 @@ type Form =
       bearerToken: string;
       model: string;
     }
-  | { kind: "account"; id: string; name: string; model: string }
+  | {
+      kind: "account";
+      id: string;
+      name: string;
+      model: string;
+      clashfastNode: ClashFastNodeBinding;
+    }
   | {
       kind: "addAccount";
       name: string;
       currentAccountName: string;
       model: string;
+      clashfastNode: ClashFastNodeBinding;
     }
-  | { kind: "captureAccount"; name: string; model: string };
+  | {
+      kind: "captureAccount";
+      name: string;
+      model: string;
+      clashfastNode: ClashFastNodeBinding;
+    };
 
 const emptyProviderForm: Form = {
   kind: "provider",
@@ -57,9 +69,8 @@ const emptyProviderForm: Form = {
  *  its enable toggle read as one block. */
 export function CodexSwitchPanel() {
   const { t } = useI18n();
-  const [state, setState] = useState<CodexSwitchState | null>(null);
-  const [loadError, setLoadError] = useState("");
-  const [busy, setBusy] = useState(false);
+  const { state, busy, message, setMessage, loadError, load, run: mutate } =
+    useAccountSwitch(api.codexSwitchState, "codexSwitch.captured");
   const [probes, setProbes] = useState<Record<string, CodexProbeState>>({});
   const [probeBusy, setProbeBusy] = useState<string | null>(null);
   const probeRunning = useRef(false);
@@ -95,42 +106,10 @@ export function CodexSwitchPanel() {
       setProbeBusy(null);
     }
   };
-  const [message, setMessage] = useState<{ ok: boolean; text: string } | null>(
-    null,
-  );
   const [form, setForm] = useState<Form | null>(null);
   // Two-step delete, same pattern as the subscription rows in Settings.
   const [confirmDelete, setConfirmDelete] = useState<string | null>(null);
   const disarmTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
-
-  const load = useCallback(async () => {
-    try {
-      const next = await api.codexSwitchState();
-      setState(next);
-      setLoadError("");
-      if (next.capturedAccount) {
-        setMessage({
-          ok: true,
-          text: t("codexSwitch.captured", { name: next.capturedAccount.name }),
-        });
-      }
-    } catch (error) {
-      setLoadError(String(error));
-    }
-  }, [t]);
-
-  useEffect(() => {
-    load();
-  }, [load]);
-
-  // Only poll while a sign-in is outstanding; otherwise the panel is idle.
-  useEffect(() => {
-    if (!state?.pendingAccount) return;
-    const timer = setInterval(() => {
-      if (!busy) load();
-    }, PENDING_POLL_MS);
-    return () => clearInterval(timer);
-  }, [state?.pendingAccount, busy, load]);
 
   useEffect(
     () => () => {
@@ -145,27 +124,15 @@ export function CodexSwitchPanel() {
     disarmTimer.current = setTimeout(() => setConfirmDelete(null), 3000);
   };
 
-  /** Every mutation returns the fresh state, so one helper covers them all. */
   const run = async (action: () => Promise<CodexSwitchResult>) => {
-    setBusy(true);
-    setMessage(null);
-    try {
-      const result = await action();
-      setState(result.state);
-      setLoadError("");
+    if (await mutate(action)) {
       setForm(null);
       setConfirmDelete(null);
-      setMessage({
-        ok: true,
-        text: result.changed ? result.message : t("codexSwitch.noChange"),
-      });
-    } catch (error) {
-      setMessage({ ok: false, text: String(error) });
-    } finally {
-      setBusy(false);
+      void loadProbes();
     }
   };
 
+  /** 提交供应商或账号表单（账号表单支持携带可选 ClashFast 节点） */
   const submitForm = () => {
     if (!form) return;
     if (form.kind === "provider") {
@@ -187,26 +154,34 @@ export function CodexSwitchPanel() {
           id: form.id,
           name: form.name,
           model: form.model,
+          clashfastNode: form.clashfastNode,
         }),
       );
     }
     if (form.kind === "captureAccount") {
-      return run(() => api.codexAccountCapture(form.name, form.model));
+      return run(() =>
+        api.codexAccountCapture(form.name, form.model, form.clashfastNode),
+      );
     }
     return run(() =>
       api.codexAccountAdd({
         name: form.name,
         currentAccountName: form.currentAccountName,
         model: form.model,
+        clashfastNode: form.clashfastNode,
       }),
     );
   };
 
-  if (loadError && !state) {
+  if (loadError) {
     return (
-      <p className="text-xs text-destructive">
-        {t("codexSwitch.loadFailed")}: {loadError}
-      </p>
+      <div className="space-y-2 text-xs text-destructive">
+        {message && !message.ok && <p>{message.text}</p>}
+        <p>{t("codexSwitch.loadFailed")}: {loadError}</p>
+        <Button variant="outline" size="sm" onClick={() => void load()}>
+          {t("common.retry")}
+        </Button>
+      </div>
     );
   }
 
@@ -265,7 +240,12 @@ export function CodexSwitchPanel() {
               variant="outline"
               disabled={busy}
               onClick={() =>
-                setForm({ kind: "captureAccount", name: "", model: "" })
+                setForm({
+                  kind: "captureAccount",
+                  name: "",
+                  model: "",
+                  clashfastNode: { ...EMPTY_CLASHFAST_NODE },
+                })
               }
             >
               {t("codexSwitch.saveCurrent")}
@@ -291,6 +271,9 @@ export function CodexSwitchPanel() {
                   id: account.id,
                   name: account.name,
                   model: account.model,
+                  clashfastNode: account.clashfastNode
+                    ? { ...account.clashfastNode }
+                    : { ...EMPTY_CLASHFAST_NODE },
                 })
               }
               onDelete={() =>
@@ -342,6 +325,7 @@ export function CodexSwitchPanel() {
               name: "",
               currentAccountName: "",
               model: "",
+              clashfastNode: { ...EMPTY_CLASHFAST_NODE },
             })
           }
         >
@@ -406,6 +390,7 @@ export function CodexSwitchPanel() {
         <FormPanel
           form={form}
           busy={busy}
+          requiresCurrentAccountName={state.requiresCurrentAccountName}
           onChange={setForm}
           onCancel={() => setForm(null)}
           onSubmit={submitForm}
@@ -456,7 +441,7 @@ function Row({
 }: {
   title: string;
   subtitle?: string;
-  badges: { label: string; variant: "success" | "warning" | "info" }[];
+  badges: { label: string; variant: "success" | "warning" | "info" | "outline" }[];
   actions: React.ReactNode;
 }) {
   return (
@@ -505,12 +490,22 @@ function AccountRow({
   // account unreachable in the upstream app.
   const isCurrent = state.currentAccountId === account.id;
   const isSignedIn = state.liveAccountId === account.id;
-  const badges: { label: string; variant: "success" | "warning" | "info" }[] =
-    [];
+  const badges: {
+    label: string;
+    variant: "success" | "warning" | "info" | "outline";
+  }[] = [];
   if (isCurrent)
     badges.push({ label: t("codexSwitch.current"), variant: "success" });
   else if (isSignedIn)
     badges.push({ label: t("codexSwitch.signedIn"), variant: "info" });
+  if (account.clashfastNode?.nodeId) {
+    badges.push({
+      label:
+        account.clashfastNode.nodeName ||
+        account.clashfastNode.nodeId.slice(0, 8),
+      variant: "outline",
+    });
+  }
 
   return (
     <Row
@@ -526,10 +521,10 @@ function AccountRow({
           <Button
             size="sm"
             variant="outline"
-            disabled={busy || isCurrent}
+            disabled={busy || (isCurrent && !account.clashfastNode?.nodeId)}
             onClick={onUse}
           >
-            {t("codexSwitch.use")}
+            {t(isCurrent && account.clashfastNode?.nodeId ? "codexSwitch.relaunch" : "codexSwitch.use")}
           </Button>
           <Button
             size="sm"
@@ -637,12 +632,14 @@ function ProviderRow({
 function FormPanel({
   form,
   busy,
+  requiresCurrentAccountName,
   onChange,
   onCancel,
   onSubmit,
 }: {
   form: Form;
   busy: boolean;
+  requiresCurrentAccountName: boolean;
   onChange: (form: Form) => void;
   onCancel: () => void;
   onSubmit: () => void;
@@ -680,7 +677,7 @@ function FormPanel({
         />
       </label>
 
-      {form.kind === "addAccount" && (
+      {form.kind === "addAccount" && requiresCurrentAccountName && (
         <label className="block space-y-1">
           <span className="text-xs text-muted-foreground">
             {t("codexSwitch.currentAccountName")}
@@ -739,6 +736,14 @@ function FormPanel({
           {t("codexSwitch.modelHint")}
         </span>
       </label>
+
+      {form.kind !== "provider" && (
+        <ClashFastNodeSelect
+          value={form.clashfastNode}
+          disabled={busy}
+          onChange={(clashfastNode) => onChange({ ...form, clashfastNode })}
+        />
+      )}
 
       <div className="flex justify-end gap-2">
         <Button

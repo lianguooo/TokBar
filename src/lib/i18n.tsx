@@ -261,6 +261,19 @@ const en = {
   "settings.codexSwitch": "Codex account & provider switch",
   "settings.codexSwitchDesc":
     "Switch the Codex account and model provider from here. Edits $CODEX_HOME/config.toml and swaps auth.json.",
+  "settings.antigravitySwitch": "Antigravity account switch",
+  "clashfast.node": "ClashFast node",
+  "clashfast.none": "None",
+  "clashfast.search": "Search nodes…",
+  "clashfast.refresh": "Refresh",
+  "clashfast.unavailable": "ClashFast unavailable",
+  "antigravitySwitch.saveCurrent": "Save current account",
+  "antigravitySwitch.addAccount": "Add account",
+  "antigravitySwitch.name": "Name",
+  "antigravitySwitch.currentAccountName": "Current account name",
+  "antigravitySwitch.pending": "{name} · waiting for sign-in",
+  "antigravitySwitch.captured": "Account {name} saved",
+  "antigravitySwitch.loadFailed": "Load failed",
   "settings.sessionDelete": "Delete individual sessions",
   "settings.sessionDeleteDesc":
     "Adds a delete action to the sessions table. Removes the session’s source log; daily totals are kept.",
@@ -268,7 +281,7 @@ const en = {
   // Codex switch
   "codexSwitch.title": "Codex Account & Provider",
   "codexSwitch.home": "Codex home: {path}",
-  "codexSwitch.restartHint": "Changes take effect the next time Codex starts.",
+  "codexSwitch.restartHint": "Switching accounts closes Codex before changing credentials and proxy settings, then restarts it.",
   "codexSwitch.accounts": "Accounts",
   "codexProbe.auto": "Automatically send after 5h reset",
   "codexProbe.test": "Test · hi",
@@ -294,6 +307,7 @@ const en = {
   "codexSwitch.signedInHint":
     "Still the signed-in account — selecting a provider only changes where requests go.",
   "codexSwitch.use": "Use",
+  "codexSwitch.relaunch": "Restart",
   "codexSwitch.working": "Working…",
   "codexSwitch.edit": "Edit",
   "codexSwitch.delete": "Delete",
@@ -315,10 +329,10 @@ const en = {
   "codexSwitch.modelHint": "Written to the top-level model in config.toml when selected.",
   "codexSwitch.currentAccountName": "Name for the account being signed out",
   "codexSwitch.addAccountWarning":
-    "Adding an account signs the current one out: its auth.json is archived here, then removed. Restart Codex, sign in as the new account, and it is picked up automatically.",
+    "Adding an account signs the current one out: its auth.json is archived here, then removed. Sign in with the new account when Codex reopens to save it here.",
   "codexSwitch.pending": "{name} · waiting for sign-in",
   "codexSwitch.pendingHint":
-    "Restart Codex and sign in as {name}. This panel adopts it automatically.",
+    "Sign in to Codex as {name}. This panel adopts it automatically.",
   "codexSwitch.captured": "Account {name} was signed in and saved",
   "codexSwitch.noChange": "Already selected — nothing was changed.",
   "codexSwitch.empty": "No accounts or providers yet.",
@@ -599,6 +613,19 @@ const zh: Record<keyof typeof en, string> = {
   "settings.codexSwitch": "Codex 账号与供应商切换",
   "settings.codexSwitchDesc":
     "在这里切换 Codex 账号和模型供应商。会修改 $CODEX_HOME/config.toml 并替换 auth.json。",
+  "settings.antigravitySwitch": "Antigravity 账号切换",
+  "clashfast.node": "ClashFast 节点",
+  "clashfast.none": "不指定节点",
+  "clashfast.search": "搜索节点…",
+  "clashfast.refresh": "刷新",
+  "clashfast.unavailable": "ClashFast 不可用",
+  "antigravitySwitch.saveCurrent": "收录当前账号",
+  "antigravitySwitch.addAccount": "添加账号",
+  "antigravitySwitch.name": "名称",
+  "antigravitySwitch.currentAccountName": "当前账号名称",
+  "antigravitySwitch.pending": "{name} · 等待登录",
+  "antigravitySwitch.captured": "账号 {name} 已收录",
+  "antigravitySwitch.loadFailed": "读取失败",
   "settings.sessionDelete": "删除单条会话",
   "settings.sessionDeleteDesc":
     "在会话列表里增加删除操作。会删掉该会话的源日志，每日用量统计保留。",
@@ -606,7 +633,7 @@ const zh: Record<keyof typeof en, string> = {
   // Codex switch
   "codexSwitch.title": "Codex 账号与供应商",
   "codexSwitch.home": "Codex 目录：{path}",
-  "codexSwitch.restartHint": "修改在 Codex 下次启动时生效。",
+  "codexSwitch.restartHint": "切换账号时会先关闭 Codex，更新登录和代理后再重启。",
   "codexSwitch.accounts": "账号",
   "codexProbe.auto": "五小时重置后自动发送",
   "codexProbe.test": "测试 · hi",
@@ -632,6 +659,7 @@ const zh: Record<keyof typeof en, string> = {
   "codexSwitch.signedInHint":
     "仍是当前登录账号 —— 选供应商只改变请求通道。",
   "codexSwitch.use": "切换",
+  "codexSwitch.relaunch": "重启",
   "codexSwitch.working": "处理中…",
   "codexSwitch.edit": "编辑",
   "codexSwitch.delete": "删除",
@@ -653,9 +681,9 @@ const zh: Record<keyof typeof en, string> = {
   "codexSwitch.modelHint": "切换到该项时写入 config.toml 的顶层 model。",
   "codexSwitch.currentAccountName": "即将退出的账号名称",
   "codexSwitch.addAccountWarning":
-    "添加账号会退出当前登录：先把 auth.json 冷备份到本地，再删除它。随后重启 Codex 并登录新账号，这里会自动收录。",
+    "添加账号会退出当前登录：先把 auth.json 冷备份到本地，再删除它。Codex 重启后请登录新账号，这里会自动收录。",
   "codexSwitch.pending": "{name} · 等待登录",
-  "codexSwitch.pendingHint": "请重启 Codex 并登录 {name}，此处会自动收录。",
+  "codexSwitch.pendingHint": "请在 Codex 登录 {name}，此处会自动收录。",
   "codexSwitch.captured": "账号 {name} 已登录并保存",
   "codexSwitch.noChange": "已经是当前项 —— 未做任何修改。",
   "codexSwitch.empty": "还没有账号或供应商。",

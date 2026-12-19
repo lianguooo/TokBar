@@ -121,11 +121,15 @@ pub enum LaunchIntent {
     Restart,
 }
 
+/// 读取当前 Codex 生效的 ClashFast 本地代理端口的回调，确保重启注入时不丢失节点绑定。
+pub type ProxyPortProvider = Arc<dyn Fn() -> Option<u16> + Send + Sync>;
+
 pub fn start(
     app_target: AppTarget,
     debug_port: u16,
     intent: LaunchIntent,
     handler: ActionHandler,
+    proxy_port_provider: ProxyPortProvider,
 ) -> Supervisor {
     let stop = Arc::new(AtomicBool::new(false));
     let status = Arc::new(Mutex::new(InjectStatus {
@@ -144,6 +148,7 @@ pub fn start(
                 debug_port,
                 intent,
                 handler,
+                proxy_port_provider,
                 thread_stop,
                 thread_status,
             );
@@ -198,6 +203,7 @@ fn supervise(
     debug_port: u16,
     intent: LaunchIntent,
     handler: ActionHandler,
+    proxy_port_provider: ProxyPortProvider,
     stop: Arc<AtomicBool>,
     status: Arc<Mutex<InjectStatus>>,
 ) {
@@ -214,7 +220,9 @@ fn supervise(
                 continue;
             }
             LoopAction::Launch => {
-                if let Err(error) = ensure_codex_running(&app_target, debug_port, &stop) {
+                if let Err(error) =
+                    ensure_codex_running(&app_target, debug_port, &proxy_port_provider, &stop)
+                {
                     set_error(&status, error);
                     sleep_interruptible(Duration::from_secs(5), &stop);
                     continue;
@@ -239,17 +247,24 @@ fn supervise(
     }
 }
 
-/// Quit a debug-less Codex, then launch one with the port open. Only called
-/// while holding the one-shot launch permit.
+/// 退出无调试端口的 Codex 后重新带调试端口（以及当前账号的 ClashFast 代理端口）启动。
 fn ensure_codex_running(
     app_target: &AppTarget,
     debug_port: u16,
+    proxy_port_provider: &ProxyPortProvider,
     stop: &Arc<AtomicBool>,
 ) -> Result<(), String> {
-    if app_running(app_target)? {
-        quit_codex(app_target)?;
+    {
+        // 注入重启与账号切换不能交错，否则可能在写入新凭据前用旧端口启动。
+        let _guard = crate::codex_switch::lock_switch()?;
+        if stop.load(Ordering::SeqCst) {
+            return Err("cancelled".to_string());
+        }
+        if app_running(app_target)? {
+            quit_codex(app_target)?;
+        }
+        launch_codex(app_target, debug_port, proxy_port_provider())?;
     }
-    launch_codex(app_target, debug_port)?;
 
     let deadline = Instant::now() + LAUNCH_TIMEOUT;
     while Instant::now() < deadline {
@@ -549,34 +564,28 @@ fn quit_codex(_app_target: &AppTarget) -> Result<(), String> {
     Err(unsupported_platform())
 }
 
-/// `open -n <bundle>` and not `open -a <name>`: with several Codex builds
-/// sharing a bundle id, LaunchServices can resolve the name to the wrong one
-/// and the debug flag lands nowhere. No `-W`, so nothing has to babysit the
-/// child process.
+/// 复用公共 `app_control::launch_app` 启动 Codex，同时保留调试端口与 ClashFast 本地代理注入。
 #[cfg(target_os = "macos")]
-fn launch_codex(app_target: &AppTarget, debug_port: u16) -> Result<(), String> {
-    let app_path = &app_target.path;
-    std::process::Command::new("open")
-        .arg("-n")
-        .arg(app_path)
-        .arg("--args")
-        .arg(format!("--remote-debugging-port={debug_port}"))
-        .arg(format!(
-            "--remote-allow-origins=http://127.0.0.1:{debug_port}"
-        ))
-        .status()
-        .map_err(|e| format!("failed to launch {}: {e}", app_path.display()))
-        .and_then(|status| {
-            if status.success() {
-                Ok(())
-            } else {
-                Err(format!("launching {} failed", app_path.display()))
-            }
-        })
+fn launch_codex(
+    app_target: &AppTarget,
+    debug_port: u16,
+    proxy_port: Option<u16>,
+) -> Result<(), String> {
+    crate::app_control::launch_app(
+        &app_target.path,
+        &crate::app_control::LaunchOptions {
+            proxy_port,
+            debug_port: Some(debug_port),
+        },
+    )
 }
 
 #[cfg(target_os = "windows")]
-fn launch_codex(app_target: &AppTarget, debug_port: u16) -> Result<(), String> {
+fn launch_codex(
+    app_target: &AppTarget,
+    debug_port: u16,
+    _proxy_port: Option<u16>,
+) -> Result<(), String> {
     let arguments = format!(
         "--remote-debugging-port={debug_port} --remote-allow-origins=http://127.0.0.1:{debug_port}"
     );
@@ -595,7 +604,11 @@ fn launch_codex(app_target: &AppTarget, debug_port: u16) -> Result<(), String> {
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-fn launch_codex(_app_target: &AppTarget, _debug_port: u16) -> Result<(), String> {
+fn launch_codex(
+    _app_target: &AppTarget,
+    _debug_port: u16,
+    _proxy_port: Option<u16>,
+) -> Result<(), String> {
     Err(unsupported_platform())
 }
 

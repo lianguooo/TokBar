@@ -2,6 +2,7 @@
 //! The separate journal is serialized across UI/background work; an attempt is
 //! persisted BEFORE POST so restart/timeouts cannot send the same probe again.
 use super::{accounts, atomic_write, codex_home, store_dir};
+use crate::clashfast::lease_node;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
@@ -62,14 +63,7 @@ fn save(store: &Path, journal: &Journal) -> Result<(), String> {
     )
     .map_err(|_| "Cannot save probe settings".into())
 }
-fn validate(store: &Path, id: &str) -> Result<(), String> {
-    if !accounts::load_metadata(store)?
-        .accounts
-        .iter()
-        .any(|a| a.id == id)
-    {
-        return Err("Account no longer exists".into());
-    }
+fn validate(store: &Path, id: &str) -> Result<accounts::AccountOption, String> {
     // Even a manually edited metadata file must not allow traversal.
     if id.is_empty()
         || !id
@@ -78,7 +72,11 @@ fn validate(store: &Path, id: &str) -> Result<(), String> {
     {
         return Err("Invalid account id".into());
     }
-    Ok(())
+    accounts::load_metadata(store)?
+        .accounts
+        .into_iter()
+        .find(|a| a.id == id)
+        .ok_or_else(|| "Account no longer exists".into())
 }
 
 pub fn states(cache: &Path) -> Result<Journal, String> {
@@ -95,10 +93,13 @@ pub fn states(cache: &Path) -> Result<Journal, String> {
 struct Credentials {
     token: String,
     account: String,
+    node_id: String,
 }
-fn credentials(store: &Path, id: &str) -> Result<Credentials, String> {
-    validate(store, id)?;
-    accounts::refresh_live_archive(&codex_home(), store);
+fn credentials(home: &Path, store: &Path, id: &str) -> Result<Credentials, String> {
+    // 在同一把切换锁下读取账号绑定和凭据，网络请求不占用切换锁。
+    let _guard = super::lock_switch()?;
+    let account = validate(store, id)?;
+    accounts::refresh_live_archive_unlocked(home, store);
     let bytes =
         fs::read(accounts::archive_path(store, id)).map_err(|_| "Cannot read account backup")?;
     let auth: Value = serde_json::from_slice(&bytes).map_err(|_| "Invalid account backup")?;
@@ -112,13 +113,24 @@ fn credentials(store: &Path, id: &str) -> Result<Credentials, String> {
     Ok(Credentials {
         token: field("access_token")?,
         account: field("account_id")?,
+        node_id: account.clashfast_node.node_id,
     })
 }
-fn client() -> ureq::Agent {
-    ureq::AgentBuilder::new()
+fn client(
+    node_id: &str,
+    lease: impl FnOnce(&str) -> Result<u16, String>,
+) -> Result<ureq::Agent, String> {
+    let mut builder = ureq::AgentBuilder::new()
         .timeout(Duration::from_secs(60))
-        .redirects(0)
-        .build()
+        .redirects(0);
+    if !node_id.is_empty() {
+        // 不能借用随桌面账号切换的固定端口。绑定失败必须终止请求。
+        let port = lease(node_id)?;
+        let proxy = ureq::Proxy::new(format!("socks5://127.0.0.1:{port}"))
+            .map_err(|_| "Invalid ClashFast proxy")?;
+        builder = builder.proxy(proxy);
+    }
+    Ok(builder.build())
 }
 fn request(agent: &ureq::Agent, method: &str, url: &str, auth: &Credentials) -> ureq::Request {
     agent
@@ -292,21 +304,19 @@ trait Transport {
 }
 struct LiveTransport {
     auth: Credentials,
-    agent: ureq::Agent,
 }
 impl Transport for LiveTransport {
     fn quota(&self) -> Result<Quota, String> {
-        fetch_quota(&self.agent, &self.auth)
+        fetch_quota(&client(&self.auth.node_id, lease_node)?, &self.auth)
     }
     fn send(&self) -> Result<(), String> {
-        send_hi(&self.agent, &self.auth)
+        send_hi(&client(&self.auth.node_id, lease_node)?, &self.auth)
     }
 }
 fn execute(store: &Path, id: &str, journal: &mut Journal, send: bool) -> Result<(), String> {
     execute_with(store, id, journal, send, || {
         Ok(LiveTransport {
-            auth: credentials(store, id)?,
-            agent: client(),
+            auth: credentials(&codex_home(), store, id)?,
         })
     })
 }
@@ -542,5 +552,82 @@ mod tests {
         assert_eq!(sent.get(), 0);
         assert!(!due(&journal["account"], now() + FIVE_HOURS));
         fs::remove_dir_all(store).unwrap();
+    }
+
+    #[test]
+    fn probe_uses_archived_accounts_own_socks_route_and_never_rebinds_desktop() {
+        use std::io::Write;
+        use std::net::TcpListener;
+
+        let cache = std::env::temp_dir().join(format!("tokbar-probe-{}", super::super::new_id()));
+        let store = store_dir(&cache);
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let node_id = format!("{:064x}", listener.local_addr().unwrap().port());
+        let metadata = json!({
+            "accounts": [
+                {"id": "desktop", "name": "A"},
+                {"id": "idle", "name": "B", "clashfastNode": {
+                    "nodeId": node_id, "nodeName": "test", "nodeSource": "test"
+                }}
+            ]
+        });
+        atomic_write(
+            &store.join("metadata.json"),
+            metadata.to_string().as_bytes(),
+        )
+        .unwrap();
+        atomic_write(
+            &accounts::archive_path(&store, "idle"),
+            br#"{"tokens":{"account_id":"B","access_token":"fixture"}}"#,
+        )
+        .unwrap();
+        let auth = credentials(&cache.join("home"), &store, "idle").unwrap();
+        assert_eq!(auth.account, "B");
+        assert_eq!(auth.node_id, node_id);
+
+        let mock = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            let mut hello = [0; 3];
+            stream.read_exact(&mut hello).unwrap();
+            assert_eq!(hello, [5, 1, 0]);
+            stream.write_all(&[5, 0]).unwrap();
+            let mut header = [0; 5];
+            stream.read_exact(&mut header).unwrap();
+            assert_eq!(&header[..4], &[5, 1, 0, 3]);
+            let mut domain = vec![0; header[4] as usize];
+            stream.read_exact(&mut domain).unwrap();
+            assert_eq!(domain, b"probe.invalid");
+            let mut port = [0; 2];
+            stream.read_exact(&mut port).unwrap();
+            assert_eq!(u16::from_be_bytes(port), 80);
+            stream.write_all(&[5, 0, 0, 1, 127, 0, 0, 1, 0, 0]).unwrap();
+            let mut reader = BufReader::new(&stream);
+            let mut request = String::new();
+            while !request.ends_with("\r\n\r\n") {
+                assert!(reader.read_line(&mut request).unwrap() > 0);
+            }
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\nB")
+                .unwrap();
+        });
+        let response = client(&auth.node_id, |requested| {
+            assert_eq!(requested, node_id);
+            Ok(u16::from_str_radix(requested, 16).unwrap())
+        })
+        .unwrap()
+        .get("http://probe.invalid/")
+        .timeout(Duration::from_secs(4))
+        .call()
+        .unwrap();
+        assert_eq!(response.into_string().unwrap(), "B");
+        mock.join().unwrap();
+        assert!(client(&auth.node_id, |_| Err("offline".into())).is_err());
+        assert!(client("invalid", lease_node).is_err());
+        assert!(client("", |_| panic!("unbound account leased a node")).is_ok());
+        assert!(!store.join("relay-port").exists());
+        fs::remove_dir_all(cache).unwrap();
     }
 }
