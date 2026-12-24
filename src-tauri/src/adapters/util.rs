@@ -1,8 +1,80 @@
 //! Shared helpers for agent adapters.
 
+use std::io::{self, BufRead, BufReader, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 use serde_json::Value;
+
+/// 只读本次打开时的长度。并发追加留给下次扫描，截断或读取失败则放弃本次结果。
+/// 多轮解析共用同一文件句柄和行缓冲，内存按最长行而非整个会话分配。
+pub(super) struct JsonlReader<R> {
+    input: io::Take<R>,
+    len: u64,
+    line: String,
+}
+
+impl JsonlReader<BufReader<std::fs::File>> {
+    pub(super) fn open(path: &Path) -> io::Result<Self> {
+        Self::new(BufReader::with_capacity(
+            64 * 1024,
+            std::fs::File::open(path)?,
+        ))
+    }
+}
+
+impl<R: BufRead + Seek> JsonlReader<R> {
+    pub(super) fn new(mut reader: R) -> io::Result<Self> {
+        let len = reader.seek(SeekFrom::End(0))?;
+        reader.rewind()?;
+        Ok(Self {
+            input: reader.take(len),
+            len,
+            line: String::new(),
+        })
+    }
+
+    pub(super) fn rewind(&mut self) -> io::Result<()> {
+        self.input.get_mut().rewind()?;
+        self.input.set_limit(self.len);
+        Ok(())
+    }
+
+    pub(super) fn next_line(&mut self) -> io::Result<Option<&str>> {
+        self.line.clear();
+        if self.input.read_line(&mut self.line)? != 0 {
+            Ok(Some(self.line.trim()))
+        } else if self.input.limit() != 0 {
+            Err(io::ErrorKind::UnexpectedEof.into())
+        } else {
+            Ok(None)
+        }
+    }
+}
+
+#[cfg(test)]
+mod jsonl_tests {
+    use super::*;
+
+    #[test]
+    fn appends_wait_for_next_scan_and_short_reads_fail() {
+        let data = b"first\r\n\r\nlast".to_vec();
+        let mut reader = JsonlReader::new(io::Cursor::new(data)).unwrap();
+        reader.input.get_mut().get_mut().extend_from_slice(b" more");
+        for _ in 0..2 {
+            assert_eq!(reader.next_line().unwrap(), Some("first"));
+            assert_eq!(reader.next_line().unwrap(), Some(""));
+            assert_eq!(reader.next_line().unwrap(), Some("last"));
+            assert_eq!(reader.next_line().unwrap(), None);
+            reader.rewind().unwrap();
+        }
+        reader.input.get_mut().get_mut().truncate(7);
+        assert_eq!(reader.next_line().unwrap(), Some("first"));
+        assert_eq!(
+            reader.next_line().unwrap_err().kind(),
+            io::ErrorKind::UnexpectedEof
+        );
+    }
+}
 
 /// Resolve data directories from a comma-separated env var, falling back
 /// to `default_rel` under $HOME. Only existing directories are returned.

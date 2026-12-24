@@ -1,8 +1,10 @@
+use std::io::{self, BufRead, Seek};
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 
 use crate::adapters::claude::parse_timestamp_ms;
+use crate::adapters::util::JsonlReader;
 use crate::types::UsageRecord;
 
 pub const AGENT: &str = "codex";
@@ -295,26 +297,61 @@ pub fn parse_file(path: &Path) -> Vec<UsageRecord> {
 }
 
 pub(crate) fn try_parse_file(path: &Path) -> std::io::Result<Vec<UsageRecord>> {
-    let content = std::fs::read_to_string(path)?;
     let session_id = path
         .file_stem()
         .map(|s| s.to_string_lossy().to_string())
         .unwrap_or_default();
-    Ok(parse_content(&content, &session_id))
+    parse_reader(JsonlReader::open(path)?, &session_id)
 }
 
-/// 解析单个 Codex rollout，并剔除子代理继承的父任务历史快照。
-/// 模型、思考强度、服务档位分别识别，缺失的档位在 DB 层按时间轴回退。
+#[cfg(test)]
 fn parse_content(content: &str, session_id: &str) -> Vec<UsageRecord> {
-    let mut records = Vec::new();
-    let (project, title) = extract_meta(content);
-    // Only the outer session owns the file. Forked history may contain more
-    // session_meta records belonging to other (including subagent) sessions.
-    let session_meta = content
-        .lines()
-        .filter_map(|line| serde_json::from_str::<RawLine>(line.trim()).ok())
-        .find(|raw| raw.kind.as_deref() == Some("session_meta"))
-        .and_then(|raw| raw.payload);
+    parse_reader(
+        JsonlReader::new(io::Cursor::new(content)).unwrap(),
+        session_id,
+    )
+    .unwrap()
+}
+
+/// 只读取外层线程的元数据。子代理可能包含父线程的 session_meta。
+fn session_metadata(
+    reader: &mut JsonlReader<impl BufRead + Seek>,
+) -> io::Result<Option<RawPayload>> {
+    while let Some(line) = reader.next_line()? {
+        if let Ok(raw) = serde_json::from_str::<RawLine>(line) {
+            if raw.kind.as_deref() == Some("session_meta") {
+                return Ok(raw.payload);
+            }
+        }
+    }
+    Ok(None)
+}
+
+fn has_agent_turn(
+    reader: &mut JsonlReader<impl BufRead + Seek>,
+    history_start: usize,
+) -> io::Result<bool> {
+    reader.rewind()?;
+    for ordinal in 0.. {
+        let Some(line) = reader.next_line()? else {
+            break;
+        };
+        if ordinal >= history_start
+            && line.contains("inter_agent_communication_metadata")
+            && serde_json::from_str::<RawLine>(line).is_ok_and(|raw| raw.starts_agent_turn())
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// 子代理计量需要预读线程归属和通信边界，避免把继承的父任务历史计入本轮。
+fn parse_reader(
+    mut reader: JsonlReader<impl BufRead + Seek>,
+    session_id: &str,
+) -> io::Result<Vec<UsageRecord>> {
+    let session_meta = session_metadata(&mut reader)?;
     let is_spawned_thread = session_meta
         .as_ref()
         .and_then(|meta| meta.source.as_ref())
@@ -337,13 +374,10 @@ fn parse_content(content: &str, session_id: &str) -> Vec<UsageRecord> {
         .as_ref()
         .is_some_and(|meta| meta.multi_agent_version.as_deref() != Some("v1"));
     let wait_for_message = (is_spawned_thread && uses_communication_protocol)
-        || (is_subagent_rollout
-            && content
-                .lines()
-                .skip(history_start)
-                .filter(|line| line.contains("inter_agent_communication_metadata"))
-                .filter_map(|line| serde_json::from_str::<RawLine>(line).ok())
-                .any(|raw| raw.starts_agent_turn()));
+        || (is_subagent_rollout && has_agent_turn(&mut reader, history_start)?);
+    reader.rewind()?;
+    let mut records = Vec::new();
+    let mut meta = SessionMeta::default();
     let mut started = !wait_for_message;
     let mut current_model = session_meta
         .as_ref()
@@ -354,8 +388,12 @@ fn parse_content(content: &str, session_id: &str) -> Vec<UsageRecord> {
     let mut usage_tracker = UsageTracker::default();
     let mut responses = std::collections::HashSet::new();
     let mut has_request_usage = false;
-    for (ordinal, line) in content.lines().enumerate() {
-        let Ok(raw) = serde_json::from_str::<RawLine>(line.trim()) else {
+    for ordinal in 0.. {
+        let Some(line) = reader.next_line()? else {
+            break;
+        };
+        meta.observe(line);
+        let Ok(raw) = serde_json::from_str::<RawLine>(line) else {
             continue;
         };
         if ordinal >= history_start && raw.starts_agent_turn() {
@@ -504,9 +542,9 @@ fn parse_content(content: &str, session_id: &str) -> Vec<UsageRecord> {
                 )
             });
         records.push(UsageRecord {
-            title: title.clone(),
+            title: String::new(),
             agent: AGENT.to_string(),
-            project: project.clone(),
+            project: String::new(),
             session_id: session_id.to_string(),
             timestamp_ms: ts,
             model,
@@ -525,55 +563,64 @@ fn parse_content(content: &str, session_id: &str) -> Vec<UsageRecord> {
             dedup_key: Some(dedup_key),
         });
     }
-    records
+    let (project, title) = meta.finish();
+    for rec in &mut records {
+        rec.project.clone_from(&project);
+        rec.title.clone_from(&title);
+    }
+    Ok(records)
 }
 
-/// Session project + title from a rollout. Project is the working directory's
-/// last path component (from `session_meta.cwd`), falling back to "Codex CLI";
-/// title is the first real user prompt, skipping Codex's injected `<...>`
-/// context blocks (plugin lists, environment context, user instructions).
-fn extract_meta(content: &str) -> (String, String) {
-    let mut project = String::new();
-    let mut title = String::new();
-    for line in content.lines() {
-        let line = line.trim();
-        if line.is_empty() {
-            continue;
+/// 项目和首条真实用户消息可能晚于第一条用量出现，扫描结束后统一补齐。
+#[derive(Default)]
+struct SessionMeta {
+    project: String,
+    title: String,
+}
+
+impl SessionMeta {
+    fn observe(&mut self, line: &str) {
+        let project = self.project.is_empty() && line.contains(r#""cwd""#);
+        let prompt =
+            self.title.is_empty() && line.contains(r#""role""#) && line.contains(r#""user""#);
+        if !project && !prompt {
+            return;
         }
-        let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
-            continue;
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(line.trim()) else {
+            return;
         };
-        let kind = v.get("type").and_then(|t| t.as_str());
-        if project.is_empty() && kind == Some("session_meta") {
+        if self.project.is_empty() && v.get("type").and_then(|t| t.as_str()) == Some("session_meta")
+        {
             if let Some(cwd) = v.pointer("/payload/cwd").and_then(|c| c.as_str()) {
-                let name = std::path::Path::new(cwd)
+                self.project = Path::new(cwd)
                     .file_name()
                     .map(|n| n.to_string_lossy().to_string())
                     .unwrap_or_default();
-                if !name.is_empty() {
-                    project = name;
-                }
             }
         }
-        if title.is_empty() && v.pointer("/payload/role").and_then(|r| r.as_str()) == Some("user") {
+        if self.title.is_empty()
+            && v.pointer("/payload/role").and_then(|r| r.as_str()) == Some("user")
+        {
             if let Some(blocks) = v.pointer("/payload/content").and_then(|c| c.as_array()) {
                 let text = blocks
                     .iter()
                     .find(|b| b.get("type").and_then(|t| t.as_str()) == Some("input_text"))
                     .and_then(|b| b.get("text").and_then(|t| t.as_str()));
                 if let Some(t) = text.and_then(super::util::clean_title) {
-                    title = t;
+                    self.title = t;
                 }
             }
         }
-        if !project.is_empty() && !title.is_empty() {
-            break;
-        }
     }
-    if project.is_empty() {
-        project = "Codex CLI".to_string();
+
+    fn finish(self) -> (String, String) {
+        let project = if self.project.is_empty() {
+            "Codex CLI".to_string()
+        } else {
+            self.project
+        };
+        (project, self.title)
     }
-    (project, title)
 }
 
 /// Legacy cumulative-only usage. Reset each counter independently so a
@@ -597,6 +644,14 @@ fn subtract_usage(total: &RawTokenUsage, previous: Option<&RawTokenUsage>) -> Ra
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn extract_meta(content: &str) -> (String, String) {
+        let mut meta = SessionMeta::default();
+        for line in content.lines() {
+            meta.observe(line);
+        }
+        meta.finish()
+    }
 
     fn cache_usage_event(timestamp: u64, info: serde_json::Value) -> String {
         serde_json::json!({

@@ -4,7 +4,8 @@ use std::sync::Mutex;
 use std::time::UNIX_EPOCH;
 
 use chrono::{Local, TimeZone};
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::types::{ToSqlOutput, ValueRef};
+use rusqlite::{params, params_from_iter, Connection, OptionalExtension};
 use serde::Serialize;
 
 use crate::adapters;
@@ -458,6 +459,9 @@ fn scan_files(
                 adapters::antigravity::AGENT => {
                     adapters::antigravity::try_parse_file(&fm.file).map_err(|e| e.to_string())
                 }
+                adapters::claude::AGENT => {
+                    adapters::claude::try_parse_file(&fm.file).map_err(|e| e.to_string())
+                }
                 adapters::codex::AGENT => {
                     adapters::codex::try_parse_file(&fm.file).map_err(|e| e.to_string())
                 }
@@ -507,9 +511,9 @@ fn scan_files(
         let mut guard = conn.lock().map_err(|e| e.to_string())?;
         let tx = guard.transaction().map_err(|e| e.to_string())?;
         for (fm, priced) in &batch {
-            tx.execute("DELETE FROM entries WHERE file_path = ?1", params![fm.path])
-                .map_err(|e| e.to_string())?;
-            for (rec, cost) in priced {
+            let unchanged =
+                retain_matching_prefix(&tx, &fm.path, priced).map_err(|e| e.to_string())?;
+            for (rec, cost) in &priced[unchanged..] {
                 stats.entries_inserted += insert_record(&tx, &fm.path, rec, *cost)?;
             }
             tx.execute(
@@ -566,24 +570,98 @@ fn unpriced_models(
     Ok(models)
 }
 
+// 比较与插入共用列顺序和值，包括可能在重新定价、切换时区后变化的字段。
+const ENTRY_COLUMNS: &str = "dedup_key, file_path, agent, project, session_id, timestamp_ms,
+    date_local, model, reasoning_effort, title, input_tokens, output_tokens, cache_creation_5m,
+    cache_creation_1h, cache_read_tokens, total_tokens, cost_usd, calculated_cost, service_tier";
+
+fn local_date(timestamp_ms: i64) -> String {
+    Local
+        .timestamp_millis_opt(timestamp_ms)
+        .single()
+        .map(|dt| dt.format("%Y-%m-%d").to_string())
+        .unwrap_or_else(|| "unknown".to_string())
+}
+
+fn entry_values<'a>(
+    file_path: &'a str,
+    rec: &'a UsageRecord,
+    calculated: f64,
+    date: &'a str,
+) -> [ValueRef<'a>; 19] {
+    use ValueRef::{Integer, Null, Real};
+    [
+        rec.dedup_key.as_deref().into(),
+        file_path.into(),
+        rec.agent.as_str().into(),
+        rec.project.as_str().into(),
+        rec.session_id.as_str().into(),
+        Integer(rec.timestamp_ms),
+        date.into(),
+        rec.model.as_str().into(),
+        rec.reasoning_effort.as_str().into(),
+        rec.title.as_str().into(),
+        Integer(rec.input_tokens as i64),
+        Integer(rec.output_tokens as i64),
+        Integer(rec.cache_creation_5m as i64),
+        Integer(rec.cache_creation_1h as i64),
+        Integer(rec.cache_read_tokens as i64),
+        Integer(rec.total_tokens() as i64),
+        rec.cost_usd.map_or(Null, Real),
+        Real(calculated),
+        rec.service_tier.into(),
+    ]
+}
+
+/// 日志追加时保留完全一致的历史行。截断、改写、去重或价格变化时，从第一处
+/// 差异起按原规则重新入库。按文件索引和行号顺序遍历，不复制历史记录到内存。
+fn retain_matching_prefix(
+    tx: &rusqlite::Transaction,
+    file_path: &str,
+    priced: &[(UsageRecord, f64)],
+) -> rusqlite::Result<usize> {
+    let mut stmt = tx.prepare_cached(&format!(
+        "SELECT id, {ENTRY_COLUMNS} FROM entries WHERE file_path = ?1 ORDER BY id"
+    ))?;
+    let mut rows = stmt.query([file_path])?;
+    let mut matched = 0;
+    while let Some(row) = rows.next()? {
+        if let Some((rec, cost)) = priced.get(matched) {
+            let date = local_date(rec.timestamp_ms);
+            let values = entry_values(file_path, rec, *cost, &date);
+            let mut same = true;
+            for (i, value) in values.iter().enumerate() {
+                if row.get_ref(i + 1)? != *value {
+                    same = false;
+                    break;
+                }
+            }
+            if same {
+                matched += 1;
+                continue;
+            }
+        }
+        let first_changed: i64 = row.get(0)?;
+        drop(rows);
+        tx.execute(
+            "DELETE FROM entries WHERE file_path = ?1 AND id >= ?2",
+            params![file_path, first_changed],
+        )?;
+        break;
+    }
+    Ok(matched)
+}
+
 fn insert_record(
     tx: &rusqlite::Transaction,
     file_path: &str,
     rec: &UsageRecord,
     calculated: f64,
 ) -> Result<usize, String> {
-    let date_local = Local
-        .timestamp_millis_opt(rec.timestamp_ms)
-        .single()
-        .map(|dt| dt.format("%Y-%m-%d").to_string())
-        .unwrap_or_else(|| "unknown".to_string());
-    let n = tx
-        .execute(
-            "INSERT INTO entries (
-               dedup_key, file_path, agent, project, session_id, timestamp_ms, date_local,
-               model, reasoning_effort, title, input_tokens, output_tokens, cache_creation_5m, cache_creation_1h,
-               cache_read_tokens, total_tokens, cost_usd, calculated_cost, service_tier
-             ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19)
+    static INSERT: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+        format!(
+            "INSERT INTO entries ({ENTRY_COLUMNS})
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19)
              ON CONFLICT(dedup_key) DO UPDATE SET
                file_path = excluded.file_path,
                reasoning_effort = excluded.reasoning_effort,
@@ -597,36 +675,67 @@ fn insert_record(
                total_tokens = excluded.total_tokens,
                cost_usd = excluded.cost_usd,
                calculated_cost = excluded.calculated_cost
-             WHERE excluded.total_tokens > entries.total_tokens",
-            params![
-                rec.dedup_key,
-                file_path,
-                rec.agent,
-                rec.project,
-                rec.session_id,
-                rec.timestamp_ms,
-                date_local,
-                rec.model,
-                rec.reasoning_effort,
-                rec.title,
-                rec.input_tokens as i64,
-                rec.output_tokens as i64,
-                rec.cache_creation_5m as i64,
-                rec.cache_creation_1h as i64,
-                rec.cache_read_tokens as i64,
-                rec.total_tokens() as i64,
-                rec.cost_usd,
-                calculated,
-                rec.service_tier
-            ],
+             WHERE excluded.total_tokens > entries.total_tokens"
         )
-        .map_err(|e| e.to_string())?;
-    Ok(n)
+    });
+    let date = local_date(rec.timestamp_ms);
+    let values = entry_values(file_path, rec, calculated, &date);
+    tx.prepare_cached(&INSERT)
+        .and_then(|mut stmt| stmt.execute(params_from_iter(values.map(ToSqlOutput::Borrowed))))
+        .map_err(|e| e.to_string())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rescans_only_write_changed_usage_and_keep_last_good_snapshot() {
+        let _env = crate::retention::ENV_LOCK.lock().unwrap();
+        let path = std::env::temp_dir().join(format!("tokbar-append-{}.jsonl", std::process::id()));
+        let conn = Mutex::new(open(Path::new(":memory:")).unwrap());
+        let pricing = PricingMap::load(None);
+        let scan = |mtime_ms, content: &[u8]| {
+            std::fs::write(&path, content).unwrap();
+            let file = FileMeta {
+                agent: adapters::claude::AGENT,
+                path: path.to_string_lossy().into_owned(),
+                file: path.clone(),
+                mtime_ms,
+                size: content.len() as i64,
+            };
+            let before = conn.lock().unwrap().total_changes();
+            let stats = scan_files(&conn, &pricing, &[file], |_, _| {}).unwrap();
+            let changes = conn.lock().unwrap().total_changes() - before;
+            (stats.files_parsed, stats.entries_inserted, changes)
+        };
+        // 包含没有去重键的旧记录，以及晚于用量到达的首条用户消息。
+        let first = r#"{"timestamp":"2026-12-01T10:00:00Z","message":{"model":"claude-opus-4-6","usage":{"input_tokens":20}}}"#;
+        let prompt = r#"{"type":"user","message":{"content":"测试标题"}}"#;
+        let second = r#"{"timestamp":"2026-12-01T10:00:01Z","message":{"id":"abc","model":"claude-opus-4-6","usage":{"input_tokens":30}}}"#;
+        let initial = format!("{first}\r\n{prompt}\r\n");
+        assert_eq!(scan(1, initial.as_bytes()).1, 1);
+        let noise = format!("{initial}{{}}\r\n");
+        // 只变更扫描指纹，历史用量没有删除或重写。
+        assert_eq!(scan(2, noise.as_bytes()), (1, 0, 1));
+        let appended = format!("{noise}{second}");
+        assert_eq!(scan(3, appended.as_bytes()), (1, 1, 2));
+        assert_eq!(scan(3, appended.as_bytes()), (0, 0, 0));
+
+        let corrected = appended.replace(":30", ":10");
+        assert_eq!(scan(4, corrected.as_bytes()), (1, 1, 3));
+        let mut broken = corrected.into_bytes();
+        broken.extend_from_slice(&[b'\n', 0xff]);
+        assert_eq!(scan(5, &broken), (0, 0, 0));
+        let totals: (i64, i64, String, i64) = conn.lock().unwrap().query_row(
+            "SELECT COUNT(*), SUM(total_tokens), MIN(title), (SELECT mtime_ms FROM scanned_files) FROM entries",
+            [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        ).unwrap();
+        assert_eq!(totals, (2, 30, "测试标题".to_owned(), 4));
+        assert_eq!(scan(6, initial.as_bytes()), (1, 0, 2));
+        assert_eq!(scan(7, b""), (1, 0, 2));
+        std::fs::remove_file(path).unwrap();
+    }
 
     /// A future nonzero Codex report must reach the persisted billing facts,
     /// not merely survive parsing. This fixture never touches the user's DB.
@@ -795,7 +904,7 @@ mod tests {
         };
         assert_eq!(scan(1).entries_inserted, 4);
         assert_eq!(scan(1).files_parsed, 0);
-        assert_eq!(scan(2).entries_inserted, 4);
+        assert_eq!(scan(2).entries_inserted, 0);
         std::fs::write(&path, [0xFF]).unwrap();
         assert_eq!(scan(3).files_parsed, 0);
         {
@@ -829,7 +938,7 @@ mod tests {
             assert_eq!(detail[0].model, "gpt-6.2-astra-ultrafast·xhigh");
         }
         std::fs::write(&path, content).unwrap();
-        assert_eq!(scan(3).entries_inserted, 4);
+        assert_eq!(scan(3).entries_inserted, 0);
         std::fs::remove_file(path).unwrap();
     }
 

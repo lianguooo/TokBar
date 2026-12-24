@@ -15,6 +15,8 @@ pub mod types;
 
 use std::collections::HashSet;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -1052,9 +1054,34 @@ fn cleanup_old_sessions(
     Ok(result)
 }
 
-enum UsageWatchSignal {
-    Changed,
-    Error(String),
+/// 扫描只需要知道是否有变化。慢扫描期间只排队一次唤醒，监听错误独立保留，
+/// 即使唤醒已排队也能在下一轮重新注册目录。
+struct UsageWatchEvents {
+    wake: Receiver<()>,
+    failed: Arc<AtomicBool>,
+}
+
+fn usage_watch_events() -> (UsageWatchEvents, impl Fn(notify::Result<notify::Event>)) {
+    let (tx, wake) = mpsc::sync_channel(1);
+    let failed = Arc::new(AtomicBool::new(false));
+    let events = UsageWatchEvents {
+        wake,
+        failed: Arc::clone(&failed),
+    };
+    let notify = move |res: notify::Result<notify::Event>| {
+        match res {
+            // 不让扫描本身的文件读取再次触发扫描。
+            Ok(event) if event.kind.is_access() => return,
+            Ok(_) => {}
+            Err(error) => {
+                if !failed.swap(true, Ordering::Relaxed) {
+                    eprintln!("usage watcher event error: {error}");
+                }
+            }
+        }
+        let _ = tx.try_send(());
+    };
+    (events, notify)
 }
 
 const WATCH_RECONCILE_INTERVAL: Duration = Duration::from_secs(30);
@@ -1104,38 +1131,21 @@ fn reconcile_usage_watches(
     (added, failed)
 }
 
-enum UsageQuietResult {
-    Ready { watch_error: bool },
-    Disconnected,
-}
-
-/// Coalesce bursts, but never postpone a scan forever while a busy agent keeps
-/// appending events. Preserve whether notify reported an error during the burst
-/// so the caller can rebuild every registration after scanning.
-fn wait_for_usage_quiet(
-    rx: &std::sync::mpsc::Receiver<UsageWatchSignal>,
-) -> UsageQuietResult {
+/// 合并连续变更，持续写入时最多等待十秒。通道断开后仍处理最后一轮扫描。
+fn wait_for_usage_quiet(events: &UsageWatchEvents) -> Result<(), mpsc::RecvError> {
     let started = Instant::now();
-    let mut watch_error = false;
-    loop {
+    while !events.failed.load(Ordering::Relaxed) {
         let remaining = WATCH_MAX_DEBOUNCE.saturating_sub(started.elapsed());
         if remaining.is_zero() {
-            return UsageQuietResult::Ready { watch_error };
+            break;
         }
-        match rx.recv_timeout(WATCH_QUIET_PERIOD.min(remaining)) {
-            Ok(UsageWatchSignal::Changed) => {}
-            Ok(UsageWatchSignal::Error(error)) => {
-                eprintln!("usage watcher event error: {error}");
-                watch_error = true;
-            }
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                return UsageQuietResult::Ready { watch_error };
-            }
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                return UsageQuietResult::Disconnected;
-            }
+        match events.wake.recv_timeout(WATCH_QUIET_PERIOD.min(remaining)) {
+            Ok(()) => {}
+            Err(RecvTimeoutError::Timeout) => break,
+            Err(RecvTimeoutError::Disconnected) => return Err(mpsc::RecvError),
         }
     }
+    Ok(())
 }
 
 fn reset_usage_watches(
@@ -1154,20 +1164,8 @@ fn reset_usage_watches(
 /// and failed watchers/scans are retried without requiring a visible window.
 fn spawn_usage_watcher(handle: tauri::AppHandle) {
     std::thread::spawn(move || loop {
-        let (tx, rx) = std::sync::mpsc::channel::<UsageWatchSignal>();
-        let watcher = notify::recommended_watcher(
-            move |res: Result<notify::Event, notify::Error>| {
-                let signal = match res {
-                    // Scanning reads the same files. Ignoring access-only
-                    // notifications prevents a read -> event -> scan loop on
-                    // backends that report open/read/close operations.
-                    Ok(event) if !event.kind.is_access() => UsageWatchSignal::Changed,
-                    Ok(_) => return,
-                    Err(error) => UsageWatchSignal::Error(error.to_string()),
-                };
-                let _ = tx.send(signal);
-            },
-        );
+        let (events, on_event) = usage_watch_events();
+        let watcher = notify::recommended_watcher(on_event);
         let mut watcher = match watcher {
             Ok(watcher) => watcher,
             Err(error) => {
@@ -1193,25 +1191,16 @@ fn spawn_usage_watcher(handle: tauri::AppHandle) {
         loop {
             let mut should_scan = false;
             let mut disconnected = false;
-            match rx.recv_timeout(WATCH_RECONCILE_INTERVAL) {
-                Ok(UsageWatchSignal::Changed) => {
+            match events.wake.recv_timeout(WATCH_RECONCILE_INTERVAL) {
+                Ok(()) => {
                     should_scan = true;
-                    match wait_for_usage_quiet(&rx) {
-                        UsageQuietResult::Ready { watch_error } => {
-                            if watch_error {
-                                reset_usage_watches(&mut watcher, &mut watched);
-                            }
-                        }
-                        UsageQuietResult::Disconnected => disconnected = true,
+                    disconnected = wait_for_usage_quiet(&events).is_err();
+                    if events.failed.swap(false, Ordering::Relaxed) {
+                        reset_usage_watches(&mut watcher, &mut watched);
                     }
                 }
-                Ok(UsageWatchSignal::Error(error)) => {
-                    eprintln!("usage watcher event error: {error}");
-                    reset_usage_watches(&mut watcher, &mut watched);
-                    should_scan = true;
-                }
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
-                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => break,
             }
 
             let (added, failed) = reconcile_usage_watches(&mut watcher, &mut watched);
@@ -1745,6 +1734,27 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn usage_watch_burst_keeps_one_wakeup_and_preserves_errors() {
+        use notify::event::AccessKind;
+        use notify::{Event, EventKind};
+
+        let (events, send) = usage_watch_events();
+        send(Ok(Event::new(EventKind::Access(AccessKind::Read))));
+        assert!(events.wake.try_recv().is_err());
+        for _ in 0..10_000 {
+            send(Ok(Event::new(EventKind::Any)));
+        }
+        send(Err(notify::Error::generic("watch failed")));
+        events.wake.try_recv().unwrap();
+        assert!(events.wake.try_recv().is_err());
+        assert!(events.failed.swap(false, Ordering::Relaxed));
+        send(Ok(Event::new(EventKind::Any)));
+        events.wake.try_recv().unwrap();
+        drop(send);
+        assert!(wait_for_usage_quiet(&events).is_err());
+    }
 
     /// The whole point of the opt-in: a fresh install, and an upgrade from a
     /// settings.json written before these fields existed, must both land on

@@ -112,21 +112,21 @@ fn collect_jsonl(dir: &Path, files: &mut Vec<PathBuf>) {
 /// Parse one JSONL file into normalized usage records.
 /// Skips lines without usage data, synthetic models, and API error messages.
 pub fn parse_file(path: &Path) -> Vec<UsageRecord> {
-    let Ok(content) = std::fs::read_to_string(path) else {
-        return Vec::new();
-    };
+    try_parse_file(path).unwrap_or_default()
+}
+
+pub(crate) fn try_parse_file(path: &Path) -> std::io::Result<Vec<UsageRecord>> {
+    let mut reader = super::util::JsonlReader::open(path)?;
     let session_id = path
         .file_stem()
         .map(|s| s.to_string_lossy().to_string())
         .unwrap_or_default();
     let project = project_name_from_path(path);
-    let title = extract_title(&content);
-
+    let mut title = None;
     let mut records = Vec::new();
-    for line in content.lines() {
-        let line = line.trim();
-        if line.is_empty() {
-            continue;
+    while let Some(line) = reader.next_line()? {
+        if title.is_none() && line.contains(r#""user""#) {
+            title = prompt_title(line);
         }
         let Ok(raw) = serde_json::from_str::<RawEntry>(line) else {
             continue;
@@ -167,7 +167,7 @@ pub fn parse_file(path: &Path) -> Vec<UsageRecord> {
             .map(|mid| format!("{}:{}", mid, raw.request_id.as_deref().unwrap_or("")));
 
         records.push(UsageRecord {
-            title: title.clone(),
+            title: String::new(),
             agent: AGENT.to_string(),
             project: project.clone(),
             session_id: raw.session_id.clone().unwrap_or_else(|| session_id.clone()),
@@ -184,46 +184,41 @@ pub fn parse_file(path: &Path) -> Vec<UsageRecord> {
             dedup_key,
         });
     }
-    records
-}
-
-/// First real user prompt in a session file, used as its title. Skips
-/// tool-result turns (content is a list of tool_result blocks) and injected
-/// context (command wrappers, system reminders — all `<...>`-prefixed).
-fn extract_title(content: &str) -> String {
-    for line in content.lines() {
-        let line = line.trim();
-        if line.is_empty() {
-            continue;
-        }
-        let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
-            continue;
-        };
-        if v.get("type").and_then(|t| t.as_str()) != Some("user") {
-            continue;
-        }
-        if v.get("isMeta").and_then(|m| m.as_bool()) == Some(true) {
-            continue;
-        }
-        let candidate = match v.pointer("/message/content") {
-            Some(serde_json::Value::String(s)) => Some(s.clone()),
-            Some(serde_json::Value::Array(blocks)) => blocks
-                .iter()
-                .find(|b| b.get("type").and_then(|t| t.as_str()) == Some("text"))
-                .and_then(|b| b.get("text").and_then(|t| t.as_str()))
-                .map(|s| s.to_string()),
-            _ => None,
-        };
-        if let Some(title) = candidate.as_deref().and_then(super::util::clean_title) {
-            return title;
+    if let Some(title) = title {
+        for rec in &mut records {
+            rec.title.clone_from(&title);
         }
     }
-    String::new()
+    Ok(records)
+}
+
+/// 跳过工具结果、注入上下文和元消息，只保留首条用户提示的标题。
+fn prompt_title(line: &str) -> Option<String> {
+    let v = serde_json::from_str::<serde_json::Value>(line).ok()?;
+    if v.get("type")?.as_str()? != "user" || v.get("isMeta").and_then(|m| m.as_bool()) == Some(true)
+    {
+        return None;
+    }
+    let candidate = match v.pointer("/message/content")? {
+        serde_json::Value::String(s) => s.as_str(),
+        serde_json::Value::Array(blocks) => blocks
+            .iter()
+            .find(|b| b.get("type").and_then(|t| t.as_str()) == Some("text"))?
+            .get("text")?
+            .as_str()?,
+        _ => return None,
+    };
+    super::util::clean_title(candidate)
 }
 
 #[cfg(test)]
 mod title_tests {
-    use super::extract_title;
+    fn extract_title(content: &str) -> String {
+        content
+            .lines()
+            .find_map(super::prompt_title)
+            .unwrap_or_default()
+    }
 
     #[test]
     fn extract_title_takes_first_real_user_prompt() {
